@@ -73,6 +73,8 @@ Use `doctor` when setup feels wrong.
 
 Use `work` whenever you do not know the next step.
 
+Use `verify` to run the project's checks and record the result (since v3.20.0).
+
 ## Automation Boundary
 
 `cycle` can run one automated Claude Code Implementer turn for either implementation
@@ -107,6 +109,28 @@ This project is designed for supervised human-in-the-loop use, not full unattend
   approval. In v3.1.6, that Reviewer also verifies relevant safe local checks and blocks when
   preservation or backward-compatibility requirements are not adequately demonstrated.
 - Safe recovery routes only to the independent Reviewer; it is never implementation approval.
+- Checks are run by the harness, not claimed by an agent (since v3.20.0). `handoff.ps1 verify`
+  runs the project's `typecheck`, `test` and `build` scripts from `package.json` (or this
+  repository's protocol suite), decides by exit code (the suite also needs a `Results` line
+  with 0 failed, as before), and writes `VERIFY_LAST.json`, bound to
+  the task, `HEAD` and every file `git status` shows with its SHA-256. `work`, `status` and
+  the commit plan show it as PASS, FAIL, NO CHECKS, NOT RUN, STALE or UNREADABLE. In this
+  version it reports and does not block, and `review-run` keeps running `typecheck` and
+  `test` only: a build can write files and change what a review sees. It knows
+  `package.json` only, so a Python project gets NO CHECKS. A project that is a subfolder of
+  its git repository gets no record (the line says NO RECORD and why), because `git status`
+  names paths from the repository's top. While `verify` runs, `cycle`, `loop`, `review-run`
+  and `master-run` refuse to start. `verify` itself is refused while a turn that holds a run
+  marker runs (an automated Implementer turn, a read-only Claude Code turn, another
+  `verify`). It is not refused during `review-run`'s checks, between two `loop` turns, or
+  during a Codex read-only turn, which hold none; after the first two, the read-only Claude
+  Code turn that follows refuses to start (exit 1). `verify` runs its checks in a process of
+  its own, so `stop` ends them without closing the terminal it was typed in. Start `verify`
+  when nothing else runs.
+- An automated Implementer turn that ends through the harness leaves no `VERIFY_LAST.json`:
+  the harness deletes it after the turn. A harness killed mid-turn, a process the turn left
+  running, or an agent with a shell in a chat window can still leave one. The record is as
+  trustworthy as the machine it runs on.
 - Any extra file, no-change turn, or malformed handoff remains blocked.
 
 ## Recommended Practice

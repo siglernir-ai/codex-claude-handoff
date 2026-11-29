@@ -56,6 +56,10 @@ Get-ChildItem Env: | Where-Object { $_.Name -match '^HANDOFF_(CLAUDE|CODEX)_MODE
     [System.Environment]::SetEnvironmentVariable($_.Name, $null, "Process")
 }
 
+# v3.20.0: the same for the Verifier's opt-out. A developer who skips build in their own
+# shell must not change what the fixtures run; the tests that use it set their own value.
+[System.Environment]::SetEnvironmentVariable("HANDOFF_VERIFY_SKIP", $null, "Process")
+
 # v3.11.0: long commands run from an agent shell detach into the background. This suite is
 # often run from an agent's shell, so fix the foreground path for every test; the tests of
 # the background path set the mode themselves.
@@ -1946,6 +1950,1062 @@ try {
 Check "the Codex Implementer turn runs the Codex cost gate and passes the resolved model" (($handoffSrcV310 -match '(?s)function Invoke-CodexImplementerTurn.{0,2500}Test-CodexModelPreflight') -and ($handoffSrcV310 -match "(?s)function Invoke-CodexImplementerTurn.{0,6000}CodexUsesConcreteModel\) \{ \`$argList \+= @\('--model'"))
 Check "every automated Codex turn adds the effort override from one helper (v3.16.0)" (([regex]::Matches($handoffSrcV310, "\`$argList \+= @\(Get-CodexEffortArgs\)").Count -eq 3) -and ($handoffSrcV310 -match "(?s)function Invoke-CodexImplementerTurn.{0,6500}Get-CodexEffortArgs"))
 
+# --- v3.20.0: the Verifier ("Proof by Exit Code") ---
+#
+# One runner for verify and the code-review path of review-run, a record in
+# VERIFY_LAST.json bound to the task, HEAD and the working tree, and one display line. Every
+# fixture here is a product repository run by the real npm, or a tiny stand-in
+# scripts/protocol-tests.ps1: the real protocol suite is never started from inside itself.
+Write-Host "[4C-4] The Verifier: verify, VERIFY_LAST.json and the Verifier line (v3.20.0)"
+
+$vfPassPackage = '{"name":"fixture","private":true,"scripts":{"typecheck":"node -e \"process.exit(0)\"","test":"node -e \"console.log(''test-ran'')\"","build":"node -e \"process.exit(0)\"","lint":"node -e \"require(''fs'').writeFileSync(''LINT_RAN'',''x'')\""}}'
+$vfFailPackage = '{"name":"fixture","private":true,"scripts":{"typecheck":"node -e \"process.exit(0)\"","test":"node -e \"console.log(''boom-from-test''); process.exit(3)\"","build":"node -e \"process.exit(0)\""}}'
+$vfSlowPackage = '{"name":"fixture","private":true,"scripts":{"test":"node -e \"setTimeout(function(){}, 60000)\""}}'
+# A build that would fail and leave a file behind: review-run must never run it.
+$vfBuildTrapPackage = '{"name":"fixture","private":true,"scripts":{"typecheck":"node -e \"process.exit(0)\"","test":"node -e \"console.log(''test-ran'')\"","build":"node -e \"require(''fs'').writeFileSync(''BUILD_RAN'',''x''); process.exit(7)\""}}'
+# Prints four credential shapes, each after a character JSON encodes as \u escape, or bare.
+$vfKeyScript = @'
+const A = 'A'.repeat(30);
+console.log("export KEY='sk-" + A + "'");
+console.log('<ghp_' + A + '>');
+console.log('&sbp_' + 'a'.repeat(30));
+console.log('AIza' + A + 'BCDEF');
+if (process.argv[2] === 'fail') process.exit(3);
+'@
+$vfKeyShapes = @('sbp_[a-z0-9]{20,}', 'sb_secret_[A-Za-z0-9_\-]{20,}', 'sk-[A-Za-z0-9_\-]{20,}', 'gh[pousr]_[A-Za-z0-9]{20,}', 'github_pat_[A-Za-z0-9_]{20,}', 'AIza[0-9A-Za-z_\-]{30,}', 'AQ\.[A-Za-z0-9_\-]{30,}', 'xox[baprs]-[A-Za-z0-9\-]{10,}', 'BEGIN [A-Z ]*PRIVATE KEY')
+function Test-HasKeyShape {
+    param([string]$Text)
+    foreach ($shape in $vfKeyShapes) { if ($Text -cmatch $shape) { return $true } }
+    return $false
+}
+
+function New-VerifyFixture {
+    param([string]$Package = "", [string]$State = "READY_FOR_REVIEW", [string]$WaitingFor = "Reviewer", [string]$Task = "verifier fixture", [string]$Roles = $DefaultRoles, [string]$HandoffText = "", [hashtable]$Extra = @{}, [switch]$NoApp, [switch]$NoGit)
+    $handoff = $HandoffText
+    if ($handoff -eq "") {
+        $handoff = (New-Handoff -State $State -WaitingFor $WaitingFor -CurrentTask $Task) -replace "## Changed Files\r?\n- None yet", "## Changed Files`n- src/app.js"
+    }
+    $files = @{ "AI_HANDOFF.md" = $handoff; ".ai/roles/ROLE_ASSIGNMENT.md" = $Roles }
+    if ($Package -ne "") { $files["package.json"] = $Package }
+    foreach ($k in $Extra.Keys) { $files[$k] = $Extra[$k] }
+    if ($NoGit) {
+        $dir = New-Fixture -Files $files
+    } else {
+        $dir = New-Fixture -Files $files -InitGit
+        Initialize-FixtureGitBaseline -Dir $dir
+    }
+    if (-not $NoApp) {
+        New-Item -ItemType Directory -Path (Join-Path $dir "src") -Force | Out-Null
+        Set-Content -Path (Join-Path $dir "src/app.js") -Value "// fixture" -Encoding utf8
+    }
+    return $dir
+}
+
+function Get-VerifyRecordJson {
+    param([string]$Dir)
+    $path = Join-Path $Dir "VERIFY_LAST.json"
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    try { return ([System.IO.File]::ReadAllText($path) | ConvertFrom-Json) } catch { return "unparseable" }
+}
+
+function Invoke-HandoffWithEnv {
+    param([string]$WorkDir, [string[]]$Arguments, [hashtable]$Env, [string]$Script = $HandoffScript)
+    $saved = @{}
+    foreach ($k in $Env.Keys) { $saved[$k] = [System.Environment]::GetEnvironmentVariable($k, "Process"); [System.Environment]::SetEnvironmentVariable($k, $Env[$k], "Process") }
+    $prevPwd = (Get-Location).Path
+    $prevCwd = [System.Environment]::CurrentDirectory
+    try {
+        Set-Location $WorkDir
+        [System.Environment]::CurrentDirectory = $WorkDir
+        $combined = & $PwshExe -NoProfile -ExecutionPolicy Bypass -File $Script @Arguments 2>&1 | Out-String
+        $code = $LASTEXITCODE
+    } finally {
+        Set-Location $prevPwd
+        [System.Environment]::CurrentDirectory = $prevCwd
+        foreach ($k in $saved.Keys) { [System.Environment]::SetEnvironmentVariable($k, $saved[$k], "Process") }
+    }
+    return @{ Code = $code; Out = $combined }
+}
+function Invoke-HandoffWithSkip {
+    param([string]$WorkDir, [string[]]$Arguments, [string]$Skip)
+    return (Invoke-HandoffWithEnv -WorkDir $WorkDir -Arguments $Arguments -Env @{ HANDOFF_VERIFY_SKIP = $Skip })
+}
+function Get-VerifyPrompt { param([string]$Dir) $p = Join-Path $Dir "FAKE_STDIN.txt"; if (Test-Path -LiteralPath $p) { return [System.IO.File]::ReadAllText($p) } else { return "" } }
+
+# v3.19.0's handoff.ps1, read from the repository's own history, so review-run can be
+# compared with the version before the Verifier rather than with a description of it.
+$vf319Script = Join-Path $FixtureRoot "handoff-v3.19.0.ps1"
+$vf319Ok = $false
+$prevEapVf = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    $vf319Text = @(& git -C $RepoRoot show "91cb899:scripts/handoff.ps1" 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $vf319Text.Count -gt 1000) {
+        [System.IO.File]::WriteAllText($vf319Script, (($vf319Text -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+        $vf319Ok = $true
+    }
+} catch { } finally { $ErrorActionPreference = $prevEapVf }
+
+# --- Exit 0, and what runs: typecheck, test, build in order; lint never ---
+$vfx = New-VerifyFixture -Package $vfPassPackage
+$r = Invoke-Handoff -WorkDir $vfx -Arguments @("verify")
+$vrec = Get-VerifyRecordJson -Dir $vfx
+Check "verify exits 0 when every check passes" ($r.Code -eq 0) "code=$($r.Code) $($r.Out)"
+Check "verify runs typecheck, test and build, in that order, with a 600-second ceiling each" (($r.Out -match "(?s)'typecheck' script for verification \(outside the sandbox, timeout 600s\).*npm run typecheck -> exit 0.*npm run test -> exit 0.*npm run build -> exit 0") -and ($null -ne $vrec) -and ((@($vrec.checks | ForEach-Object { $_.name }) -join ",") -eq "typecheck,test,build")) $r.Out
+Check "verify never runs lint" ((-not (Test-Path -LiteralPath (Join-Path $vfx "LINT_RAN"))) -and ($r.Out -notmatch "npm run lint"))
+$vfHead = (& git -C $vfx rev-parse HEAD 2>$null | Out-String).Trim()
+$vfAppHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $vfx "src/app.js")).Hash.ToLowerInvariant()
+$vrecOk = ($null -ne $vrec) -and ($vrec -isnot [string]) -and ($vrec.handoffVerification -eq 1) -and ($vrec.writtenBy -eq "handoff.ps1 verify") -and ($vrec.task -ceq "verifier fixture") -and ($vrec.head -eq $vfHead) -and ($vrec.result -eq "pass") -and (@($vrec.skipped).Count -eq 0) -and (@($vrec.skipRequested).Count -eq 0) -and (@($vrec.treeChanged).Count -eq 0) -and ($vrec.selfDefined -eq $false) -and ($vrec.redacted -eq 0) -and ([string]$vrec.writtenUtc -match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$')
+Check "the record names the writer, the task, HEAD, the result and the time" $vrecOk ([System.IO.File]::ReadAllText((Join-Path $vfx "VERIFY_LAST.json")))
+$vfTest = @($vrec.checks | Where-Object { $_.name -eq "test" })
+Check "each check records its command, exit code, status, duration and last output" (($vfTest.Count -eq 1) -and ($vfTest[0].command -eq "npm run test") -and ($vfTest[0].exit -eq 0) -and ($vfTest[0].status -eq "pass") -and ($null -ne $vfTest[0].seconds) -and ($vfTest[0].tail -match "test-ran"))
+Check "the record binds the git status file set (coordination files excluded) and each hash" ((@($vrec.files).Count -eq 1) -and ($vrec.files[0].path -ceq "src/app.js") -and ($vrec.files[0].sha256 -eq $vfAppHash))
+$vfBytes = [System.IO.File]::ReadAllBytes((Join-Path $vfx "VERIFY_LAST.json"))
+$vfTmp = @(Get-ChildItem -LiteralPath $vfx -Recurse -Force -File | Where-Object { ($_.FullName -notmatch '[\\/]\.git[\\/]') -and ($_.Name -like "*.tmp") })
+Check "the record is ASCII, UTF-8 without a BOM, and no *.tmp file is created in the project" ((-not ($vfBytes | Where-Object { $_ -gt 127 })) -and (-not ($vfBytes.Length -ge 3 -and $vfBytes[0] -eq 0xEF -and $vfBytes[1] -eq 0xBB)) -and ($vfTmp.Count -eq 0)) (($vfTmp | ForEach-Object { $_.Name }) -join ",")
+Check "verify prints the PASS line, bound to the same tree" ($r.Out -match "Verifier: PASS - typecheck, test, build \(same tree, \d{4}-\d{2}-\d{2}T")
+Check "a finished verify leaves no run marker" (-not (Test-Path -LiteralPath (Join-Path $vfx "HANDOFF_RUN.json")))
+
+# --- The line in status, work and the commit plan, and only where there is work to verify ---
+$r = Invoke-Handoff -WorkDir $vfx -Arguments @("status")
+Check "status shows the PASS line" (($r.Code -eq 0) -and ($r.Out -match "(?m)^Verifier: PASS - typecheck, test, build \(same tree, ")) $r.Out
+$r = Invoke-Handoff -WorkDir $vfx -Arguments @("work")
+Check "work shows the PASS line" (($r.Code -eq 0) -and ($r.Out -match "(?m)^Verifier: PASS - typecheck, test, build")) $r.Out
+$r = Invoke-Handoff -WorkDir $vfx -Arguments @("commit-check")
+Check "the commit plan (commit-check) shows the PASS line" ($r.Out -match "(?m)^Verifier: PASS - typecheck, test, build") $r.Out
+Check "an un-ignored VERIFY_LAST.json never enters the commit plan" (($r.Out -notmatch "(?m)^\s+VERIFY_LAST\.json\s*$") -and ($r.Out -match "(?m)^\s+src/app\.js\s*$"))
+$vfImpl = New-VerifyFixture -Package $vfPassPackage -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer"
+Copy-Item -LiteralPath (Join-Path $vfx "VERIFY_LAST.json") -Destination (Join-Path $vfImpl "VERIFY_LAST.json")
+$r = Invoke-Handoff -WorkDir $vfImpl -Arguments @("status")
+Check "status shows no Verifier line where there is no work to verify" (($r.Code -eq 0) -and ($r.Out -notmatch "Verifier:")) $r.Out
+$vfImplemented = New-VerifyFixture -Package $vfPassPackage -State "IMPLEMENTED" -WaitingFor "User"
+$null = Invoke-Handoff -WorkDir $vfImplemented -Arguments @("verify")
+$r = Invoke-Handoff -WorkDir $vfImplemented -Arguments @("status")
+Check "status shows the Verifier line in IMPLEMENTED" (($r.Code -eq 0) -and ($r.Out -match "(?m)^Verifier: PASS - typecheck, test, build")) $r.Out
+$vfDone = New-VerifyFixture -Package $vfPassPackage -State "REVIEW_DONE" -WaitingFor "User"
+$vfDoneMissing = Invoke-Handoff -WorkDir $vfDone -Arguments @("commit-check")
+Check "commit-check without a record says NOT RUN and names the command" ($vfDoneMissing.Out -match "(?m)^Verifier: NOT RUN - run: handoff\.ps1 verify") $vfDoneMissing.Out
+$null = Invoke-Handoff -WorkDir $vfDone -Arguments @("verify")
+$vfDonePass = Invoke-Handoff -WorkDir $vfDone -Arguments @("commit-check")
+$vfDoneValid = [System.IO.File]::ReadAllText((Join-Path $vfDone "VERIFY_LAST.json"))
+Set-Content -LiteralPath (Join-Path $vfDone "VERIFY_LAST.json") -Value "not json" -Encoding ascii
+$vfDoneBad = Invoke-Handoff -WorkDir $vfDone -Arguments @("commit-check")
+$vfDoneStatus = Invoke-Handoff -WorkDir $vfDone -Arguments @("status")
+Check "an unreadable record is shown, and commit-check and status keep their exit codes" (($vfDoneBad.Out -match "Verifier: UNREADABLE") -and ($vfDonePass.Out -match "Verifier: PASS") -and ($vfDoneMissing.Code -eq $vfDonePass.Code) -and ($vfDoneBad.Code -eq $vfDonePass.Code) -and ($vfDoneStatus.Code -eq 0)) "missing=$($vfDoneMissing.Code) pass=$($vfDonePass.Code) bad=$($vfDoneBad.Code)"
+
+# --- The reader is strict: a record is trusted for nothing it does not prove ---
+$vfCraftBase = $vfDoneValid | ConvertFrom-Json
+function Test-CraftedRecord {
+    param([string]$Name, [scriptblock]$Mutate, [string]$Raw = "")
+    $text = $Raw
+    if ($text -eq "") {
+        $copy = $vfDoneValid | ConvertFrom-Json
+        & $Mutate $copy
+        $text = $copy | ConvertTo-Json -Depth 6 -Compress
+    }
+    [System.IO.File]::WriteAllText((Join-Path $vfDone "VERIFY_LAST.json"), $text, (New-Object System.Text.UTF8Encoding($false)))
+    $res = Invoke-Handoff -WorkDir $vfDone -Arguments @("status")
+    Check "a crafted record is UNREADABLE: $Name" (($res.Code -eq 0) -and ($res.Out -match "(?m)^Verifier: UNREADABLE") -and ($res.Out -notmatch "Verifier: PASS")) $res.Out
+}
+[System.IO.File]::WriteAllText((Join-Path $vfDone "VERIFY_LAST.json"), ($vfCraftBase | ConvertTo-Json -Depth 6 -Compress), (New-Object System.Text.UTF8Encoding($false)))
+$r = Invoke-Handoff -WorkDir $vfDone -Arguments @("status")
+Check "the same record, decoded and re-encoded unchanged, still reads PASS (the control)" ($r.Out -match "(?m)^Verifier: PASS - typecheck, test, build") $r.Out
+Test-CraftedRecord -Name "result pass with a failing check inside" -Mutate { param($c) $c.checks[1].exit = 3; $c.checks[1].status = "fail" }
+Test-CraftedRecord -Name "result pass with no check at all" -Mutate { param($c) $c.checks = @() }
+Test-CraftedRecord -Name "files null" -Mutate { param($c) $c.files = $null }
+Test-CraftedRecord -Name "handoffVerification [1]" -Mutate { param($c) $c.handoffVerification = @(1) }
+Test-CraftedRecord -Name "an unknown writer" -Mutate { param($c) $c.writtenBy = "an agent in a chat window" }
+Test-CraftedRecord -Name "a writtenUtc that does not parse" -Mutate { param($c) $c.writtenUtc = "yesterday" }
+Test-CraftedRecord -Name "status pass with a nonzero exit" -Mutate { param($c) $c.checks[0].exit = 1 }
+Test-CraftedRecord -Name "an exit code that is not an integer" -Mutate { param($c) $c.checks[0].exit = "0" }
+Test-CraftedRecord -Name "an unknown skipped name" -Mutate { param($c) $c.skipped = @("lint") }
+Test-CraftedRecord -Name "an empty task" -Mutate { param($c) $c.task = "" }
+Test-CraftedRecord -Name "a missing field" -Mutate { param($c) $c.PSObject.Properties.Remove("treeChanged") }
+Test-CraftedRecord -Name "a truncated file" -Raw ($vfDoneValid.Substring(0, [int]($vfDoneValid.Length / 2)))
+# v3.20.0 second review: a check's duration and tail are checked too.
+Test-CraftedRecord -Name "a negative duration" -Mutate { param($c) $c.checks[0].seconds = -1 }
+Test-CraftedRecord -Name "a duration that is a string" -Mutate { param($c) $c.checks[0].seconds = "1" }
+Test-CraftedRecord -Name "a tail that is a number" -Mutate { param($c) $c.checks[0].tail = 5 }
+Test-CraftedRecord -Name "a tail that is null" -Mutate { param($c) $c.checks[0].tail = $null }
+$vfExtra = $vfDoneValid | ConvertFrom-Json
+$vfExtra | Add-Member -NotePropertyName "addedLater" -NotePropertyValue "x"
+[System.IO.File]::WriteAllText((Join-Path $vfDone "VERIFY_LAST.json"), ($vfExtra | ConvertTo-Json -Depth 6 -Compress), (New-Object System.Text.UTF8Encoding($false)))
+$r = Invoke-Handoff -WorkDir $vfDone -Arguments @("status")
+Check "an unknown extra field is ignored: the record still reads PASS" ($r.Out -match "(?m)^Verifier: PASS - typecheck, test, build") $r.Out
+
+# --- Stale: a file edit, a task change, a new commit, and the real tree ---
+$vfStale = New-VerifyFixture -Package $vfPassPackage -Extra @{ "lib/tracked.js" = "// tracked" }
+$null = Invoke-Handoff -WorkDir $vfStale -Arguments @("verify")
+Add-Content -LiteralPath (Join-Path $vfStale "src/app.js") -Value "// edited after verify" -Encoding utf8
+$r = Invoke-Handoff -WorkDir $vfStale -Arguments @("status")
+Check "an edited file makes the record STALE" ($r.Out -match "(?m)^Verifier: STALE - files changed since the last verification\. Run: handoff\.ps1 verify") $r.Out
+$null = Invoke-Handoff -WorkDir $vfStale -Arguments @("verify")
+$vfStaleHandoff = Join-Path $vfStale "AI_HANDOFF.md"
+[System.IO.File]::WriteAllText($vfStaleHandoff, ((Get-Content -Raw -LiteralPath $vfStaleHandoff) -replace "Current Task: verifier fixture", "Current Task: another task"), (New-Object System.Text.UTF8Encoding($false)))
+$r = Invoke-Handoff -WorkDir $vfStale -Arguments @("status")
+Check "a task change makes the record STALE" ($r.Out -match "Verifier: STALE - the task changed since the last verification") $r.Out
+$null = Invoke-Handoff -WorkDir $vfStale -Arguments @("verify")
+Set-Content -LiteralPath (Join-Path $vfStale "other.txt") -Value "unrelated" -Encoding utf8
+& git -C $vfStale add -- other.txt 2>$null | Out-Null
+& git -C $vfStale -c core.autocrlf=false commit -q -m "unrelated commit" 2>$null | Out-Null
+$r = Invoke-Handoff -WorkDir $vfStale -Arguments @("status")
+Check "a new commit makes the record STALE" ($r.Out -match "Verifier: STALE - a commit was made since the last verification") $r.Out
+$null = Invoke-Handoff -WorkDir $vfStale -Arguments @("verify")
+Add-Content -LiteralPath (Join-Path $vfStale "lib/tracked.js") -Value "// an edit nobody declared" -Encoding utf8
+$r = Invoke-Handoff -WorkDir $vfStale -Arguments @("status")
+Check "an edit to an undeclared tracked file makes the record STALE" ($r.Out -match "Verifier: STALE - the set of changed files changed since the last verification") $r.Out
+$null = Invoke-Handoff -WorkDir $vfStale -Arguments @("verify")
+Set-Content -LiteralPath (Join-Path $vfStale "lib/new-undeclared.js") -Value "// new" -Encoding utf8
+$r = Invoke-Handoff -WorkDir $vfStale -Arguments @("status")
+Check "an undeclared new file makes the record STALE" ($r.Out -match "Verifier: STALE - the set of changed files changed") $r.Out
+$null = Invoke-Handoff -WorkDir $vfStale -Arguments @("verify")
+[System.IO.File]::WriteAllText($vfStaleHandoff, ((Get-Content -Raw -LiteralPath $vfStaleHandoff) -replace "- src/app.js", "- src/app.js`n- src/extra.js"), (New-Object System.Text.UTF8Encoding($false)))
+$r = Invoke-Handoff -WorkDir $vfStale -Arguments @("status")
+Check "editing only the Changed Files list does not touch a record bound to the tree" ($r.Out -match "(?m)^Verifier: PASS - ") $r.Out
+# A deletion is bound as MISSING: still deleted reads PASS, restored reads STALE.
+$vfDel = New-VerifyFixture -Package $vfPassPackage -Extra @{ "lib/gone.js" = "// will be deleted" }
+Remove-Item -LiteralPath (Join-Path $vfDel "lib/gone.js") -Force
+$null = Invoke-Handoff -WorkDir $vfDel -Arguments @("verify")
+$vrec = Get-VerifyRecordJson -Dir $vfDel
+$r = Invoke-Handoff -WorkDir $vfDel -Arguments @("status")
+Check "a deleted file is bound as MISSING, and while it stays deleted the record reads PASS" ((@($vrec.files | Where-Object { ($_.path -ceq "lib/gone.js") -and ($_.sha256 -ceq "MISSING") }).Count -eq 1) -and ($r.Out -match "(?m)^Verifier: PASS - ")) $r.Out
+& git -C $vfDel checkout -- lib/gone.js 2>$null | Out-Null
+$r = Invoke-Handoff -WorkDir $vfDel -Arguments @("status")
+Check "restoring the deleted file makes the record STALE" ($r.Out -match "Verifier: STALE - the set of changed files changed") $r.Out
+# A clean tree is bound to HEAD alone; any edit then reads STALE.
+$vfClean = New-VerifyFixture -Package $vfPassPackage -NoApp
+$null = Invoke-Handoff -WorkDir $vfClean -Arguments @("verify")
+$vrec = Get-VerifyRecordJson -Dir $vfClean
+$r = Invoke-Handoff -WorkDir $vfClean -Arguments @("status")
+Check "on a clean tree the record binds HEAD and no file, and reads PASS" ((@($vrec.files).Count -eq 0) -and ($r.Out -match "(?m)^Verifier: PASS - ")) $r.Out
+Set-Content -LiteralPath (Join-Path $vfClean "package.json") -Value $vfFailPackage -Encoding utf8
+$r = Invoke-Handoff -WorkDir $vfClean -Arguments @("status")
+Check "after verify on a clean tree, any edit makes the record STALE" ($r.Out -match "Verifier: STALE - the set of changed files changed") $r.Out
+# A file that cannot be read is bound as UNREADABLE and never matches.
+$vfLocked = New-VerifyFixture -Package $vfPassPackage
+$vfLock = [System.IO.File]::Open((Join-Path $vfLocked "src/app.js"), [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+try {
+    $null = Invoke-Handoff -WorkDir $vfLocked -Arguments @("verify")
+    $vrec = Get-VerifyRecordJson -Dir $vfLocked
+    $r = Invoke-Handoff -WorkDir $vfLocked -Arguments @("status")
+} finally { $vfLock.Close() }
+$r2 = Invoke-Handoff -WorkDir $vfLocked -Arguments @("status")
+Check "a file that cannot be read is bound as UNREADABLE, and such a record is STALE, locked or not" ((@($vrec.files | Where-Object { ($_.path -ceq "src/app.js") -and ($_.sha256 -ceq "UNREADABLE") }).Count -eq 1) -and ($r.Out -match "Verifier: STALE - files changed") -and ($r2.Out -match "Verifier: STALE - files changed")) "$($r.Out) $($r2.Out)"
+# A check that rewrites a file in the verified tree: said at once, and the record is stale.
+$vfRewrite = New-VerifyFixture -Package '{"name":"fixture","private":true,"scripts":{"test":"node -e \"require(''fs'').appendFileSync(''src/app.js'', ''// rewritten by a check'')\""}}'
+$r = Invoke-Handoff -WorkDir $vfRewrite -Arguments @("verify")
+$r2 = Invoke-Handoff -WorkDir $vfRewrite -Arguments @("status")
+Check "a check that rewrites a file in the verified tree is reported, and the record is stale at once" (($r.Code -eq 0) -and ($r.Out -match "WARNING: a check changed a file in the verified tree: src/app\.js") -and ($r2.Out -match "Verifier: STALE - files changed")) "$($r.Out) $($r2.Out)"
+# A task that changes its own checks says so.
+$vfSelf = New-VerifyFixture -Package $vfPassPackage
+Set-Content -LiteralPath (Join-Path $vfSelf "package.json") -Value ($vfPassPackage + " ") -Encoding utf8
+$null = Invoke-Handoff -WorkDir $vfSelf -Arguments @("verify")
+$vrec = Get-VerifyRecordJson -Dir $vfSelf
+$r = Invoke-Handoff -WorkDir $vfSelf -Arguments @("status")
+Check "a changed package.json is recorded and shown: the task changes its own checks" (($vrec.selfDefined -eq $true) -and ($r.Out -match "Verifier: PASS - typecheck, test, build \(same tree, [^)]+\) - this task changes its own checks")) $r.Out
+
+# --- Exit 1: a failing check, and a timeout ---
+$vfFail = New-VerifyFixture -Package $vfFailPackage
+$r = Invoke-Handoff -WorkDir $vfFail -Arguments @("verify")
+$vrec = Get-VerifyRecordJson -Dir $vfFail
+Check "verify exits 1 when a check fails, and still runs the rest" (($r.Code -eq 1) -and ($r.Out -match "npm run build -> exit 0") -and ($null -ne $vrec) -and ($vrec.result -eq "fail")) "code=$($r.Code)"
+Check "a failing check is recorded with its exit code and output" ((@($vrec.checks | Where-Object { ($_.name -eq "test") -and ($_.exit -eq 3) -and ($_.status -eq "fail") -and ($_.tail -match "boom-from-test") }).Count -eq 1))
+$r = Invoke-Handoff -WorkDir $vfFail -Arguments @("status")
+Check "status shows the FAIL line with the command and its exit code" ($r.Out -match "(?m)^Verifier: FAIL - npm run test -> exit 3\s*$") $r.Out
+$vfSlow = New-VerifyFixture -Package $vfSlowPackage
+$vfWatch = [System.Diagnostics.Stopwatch]::StartNew()
+$r = Invoke-Handoff -WorkDir $vfSlow -Arguments @("verify", "-TimeoutSeconds", "3")
+$vfWatch.Stop()
+$vrec = Get-VerifyRecordJson -Dir $vfSlow
+Check "an explicit -TimeoutSeconds replaces the 600-second ceiling, stops a hanging check, and verify exits 1" (($r.Code -eq 1) -and ($r.Out -match "timeout 3s\)") -and ($r.Out -match "npm run test -> TIMED OUT after 3s") -and ($vfWatch.Elapsed.TotalSeconds -lt 45) -and ($null -ne $vrec) -and (@($vrec.checks)[0].status -eq "timeout")) "code=$($r.Code) secs=$($vfWatch.Elapsed.TotalSeconds) $($r.Out)"
+$r = Invoke-Handoff -WorkDir $vfSlow -Arguments @("status")
+Check "status shows a timed-out check as FAIL ... TIMED OUT" ($r.Out -match "Verifier: FAIL - npm run test -> TIMED OUT") $r.Out
+$r = Invoke-Handoff -WorkDir $vfSlow -Arguments @("verify", "-TimeoutSeconds", "0")
+Check "verify refuses a -TimeoutSeconds below 1 with exit 1 and runs nothing" (($r.Code -eq 1) -and ($r.Out -match "TimeoutSeconds must be at least 1") -and ($r.Out -notmatch "Running the project"))
+
+# --- Exit 3: nothing to run, or no runner ---
+$vfNone = New-VerifyFixture
+$r = Invoke-Handoff -WorkDir $vfNone -Arguments @("verify")
+$vrec = Get-VerifyRecordJson -Dir $vfNone
+Check "verify exits 3 without a package.json, and records result none" (($r.Code -eq 3) -and ($null -ne $vrec) -and ($vrec.result -eq "none") -and (@($vrec.checks).Count -eq 0)) "code=$($r.Code)"
+$r = Invoke-Handoff -WorkDir $vfNone -Arguments @("status")
+Check "status shows NO CHECKS with the reason" ($r.Out -match "Verifier: NO CHECKS - there is no package.json") $r.Out
+$vfNoScripts = New-VerifyFixture -Package '{"name":"fixture","private":true,"scripts":{"lint":"node -e \"process.exit(0)\"","test":"echo \"Error: no test specified\" && exit 1"}}'
+$r = Invoke-Handoff -WorkDir $vfNoScripts -Arguments @("verify")
+$vfNoScriptsStatus = Invoke-Handoff -WorkDir $vfNoScripts -Arguments @("status")
+Check "a package.json with only lint and the npm placeholder test gives NO CHECKS, exit 3" (($r.Code -eq 3) -and ($vfNoScriptsStatus.Out -match "Verifier: NO CHECKS - package.json declares none of typecheck, test, build")) "code=$($r.Code) $($vfNoScriptsStatus.Out)"
+$vfBadJson = New-VerifyFixture -Package '{"name": broken'
+$r = Invoke-Handoff -WorkDir $vfBadJson -Arguments @("verify")
+Check "an unparseable package.json gives exit 3, not a pass or a fail" (($r.Code -eq 3) -and ($r.Out -match "Verifier: NO CHECKS - package.json could not be parsed")) "code=$($r.Code) $($r.Out)"
+$vfNoNpm = New-VerifyFixture -Package $vfPassPackage
+$r = Invoke-HandoffWithEnv -WorkDir $vfNoNpm -Arguments @("verify") -Env @{ Path = ((Join-Path $env:SystemRoot "System32") + [System.IO.Path]::PathSeparator + (Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0")) }
+Check "verify exits 3 when npm is not available" (($r.Code -eq 3) -and ($r.Out -match "npm is not available")) "code=$($r.Code) $($r.Out)"
+
+# --- Exit 5, and no git: what happens when nothing can be recorded ---
+$vfNoWrite = New-VerifyFixture -Package $vfPassPackage
+New-Item -ItemType Directory -Path (Join-Path $vfNoWrite "VERIFY_LAST.json") -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $vfNoWrite "VERIFY_LAST.json/inside.txt") -Value "x" -Encoding ascii
+$r = Invoke-Handoff -WorkDir $vfNoWrite -Arguments @("verify")
+Check "a record that cannot be written is exit 5 with a plain message, and a folder by that name is left alone" (($r.Code -eq 5) -and ($r.Out -match "the checks ran \(result: pass\), but VERIFY_LAST\.json could not be written") -and (Test-Path -LiteralPath (Join-Path $vfNoWrite "VERIFY_LAST.json/inside.txt"))) "code=$($r.Code) $($r.Out)"
+$vfNoGit = New-VerifyFixture -Package $vfPassPackage -NoGit
+$r = Invoke-Handoff -WorkDir $vfNoGit -Arguments @("verify")
+Check "without readable git state verify still runs, exits by result, warns, and writes no record" (($r.Code -eq 0) -and ($r.Out -match "npm run test -> exit 0") -and ($r.Out -match "git status could not be read") -and (-not (Test-Path -LiteralPath (Join-Path $vfNoGit "VERIFY_LAST.json")))) "code=$($r.Code) $($r.Out)"
+# v3.20.0 second review: with no Current Task the writer produced a record its own reader
+# refused. Now none is written, and the checks still decide the exit code.
+$vfNoTask = New-VerifyFixture -Package $vfPassPackage -Task ""
+$r = Invoke-Handoff -WorkDir $vfNoTask -Arguments @("verify")
+Check "with no Current Task verify runs the checks, exits by result, says why, and writes no record" (($r.Code -eq 0) -and ($r.Out -match "npm run test -> exit 0") -and ($r.Out -match "no record was written because AI_HANDOFF\.md names no Current Task") -and ($r.Out -notmatch "Verifier: UNREADABLE") -and (-not (Test-Path -LiteralPath (Join-Path $vfNoTask "VERIFY_LAST.json")))) "code=$($r.Code) $($r.Out)"
+# The record's time is written and read in the invariant culture: under fi-FI the time
+# separator is a dot, and under th-TH the year is Buddhist.
+$vfCultureWrap = Join-Path $FixtureRoot "verify-culture-wrap.ps1"
+[System.IO.File]::WriteAllText($vfCultureWrap, "param([string]`$Culture, [string]`$Script)`r`n[System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo(`$Culture)`r`n& `$Script @args`r`nexit `$LASTEXITCODE`r`n", (New-Object System.Text.UTF8Encoding($false)))
+foreach ($vfCulture in @("fi-FI", "th-TH")) {
+    $vfCul = New-VerifyFixture -Package $vfPassPackage
+    $r = Invoke-HandoffWithEnv -WorkDir $vfCul -Arguments @($vfCulture, $HandoffScript, "verify") -Env @{} -Script $vfCultureWrap
+    $vrec = Get-VerifyRecordJson -Dir $vfCul
+    $vfYear = (Get-Date).ToUniversalTime().Year
+    $vfStamp = if (($null -ne $vrec) -and ($vrec -isnot [string])) { [string]$vrec.writtenUtc } else { "" }
+    $r2 = Invoke-HandoffWithEnv -WorkDir $vfCul -Arguments @($vfCulture, $HandoffScript, "status") -Env @{} -Script $vfCultureWrap
+    Check "under $vfCulture the record's time is invariant (yyyy-MM-ddTHH:mm:ssZ, Gregorian) and reads PASS" (($r.Code -eq 0) -and ($vfStamp -match "^$vfYear-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$") -and ($r.Out -match "(?m)^Verifier: PASS - ") -and ($r2.Out -match "(?m)^Verifier: PASS - typecheck, test, build \(same tree, $vfYear-")) "code=$($r.Code) stamp=$vfStamp $($r.Out) $($r2.Out)"
+}
+# A project in a subfolder of its repository: git status names paths from the top, so the
+# record bound every file as MISSING and read PASS through any edit. Now no record is
+# written or read there, and the line says why instead of asking for verify.
+$vfTop = New-Fixture -Files @{ "README.txt" = "top" } -InitGit
+$vfSub = Join-Path $vfTop "proj"
+$vfSubHandoff = (New-Handoff -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -CurrentTask "verifier fixture") -replace "## Changed Files\r?\n- None yet", "## Changed Files`n- src/app.js"
+foreach ($vfSubFile in @(@{ Rel = "AI_HANDOFF.md"; Text = $vfSubHandoff }, @{ Rel = ".ai/roles/ROLE_ASSIGNMENT.md"; Text = $DefaultRoles }, @{ Rel = "package.json"; Text = $vfPassPackage })) {
+    $vfSubTarget = Join-Path $vfSub $vfSubFile.Rel
+    New-Item -ItemType Directory -Path (Split-Path -Parent $vfSubTarget) -Force | Out-Null
+    Set-Content -Path $vfSubTarget -Value $vfSubFile.Text -Encoding utf8
+}
+Initialize-FixtureGitBaseline -Dir $vfTop
+New-Item -ItemType Directory -Path (Join-Path $vfSub "src") -Force | Out-Null
+Set-Content -Path (Join-Path $vfSub "src/app.js") -Value "// fixture" -Encoding utf8
+$r = Invoke-Handoff -WorkDir $vfSub -Arguments @("verify")
+Check "in a subfolder of its repository verify runs the checks, exits by result, says why, and writes no record" (($r.Code -eq 0) -and ($r.Out -match "npm run test -> exit 0") -and ($r.Out -match "no record was written because this project is not the top-level folder of its git repository") -and (-not (Test-Path -LiteralPath (Join-Path $vfSub "VERIFY_LAST.json")))) "code=$($r.Code) $($r.Out)"
+Add-Content -LiteralPath (Join-Path $vfSub "src/app.js") -Value "// edited after verify" -Encoding utf8
+$r = Invoke-Handoff -WorkDir $vfSub -Arguments @("status")
+$vfSubLine = @($r.Out -split "`r?`n" | Where-Object { $_ -match '^Verifier:' })
+Check "in a subfolder the Verifier line says there is no record and why, and does not ask for verify" (($vfSubLine.Count -eq 1) -and ($vfSubLine[0] -match "^Verifier: NO RECORD - this project is not the top-level folder of its git repository") -and ($vfSubLine[0] -notmatch "Run: handoff\.ps1 verify")) $r.Out
+[System.IO.File]::WriteAllText((Join-Path $vfSub "VERIFY_LAST.json"), $vfDoneValid, (New-Object System.Text.UTF8Encoding($false)))
+$r = Invoke-Handoff -WorkDir $vfSub -Arguments @("status")
+Check "in a subfolder a record found there is not read either" (($r.Out -match "(?m)^Verifier: NO RECORD - ") -and ($r.Out -notmatch "Verifier: (PASS|STALE|UNREADABLE)")) $r.Out
+
+# --- HANDOFF_VERIFY_SKIP ---
+$vfSkip = New-VerifyFixture -Package $vfPassPackage
+$r = Invoke-HandoffWithSkip -WorkDir $vfSkip -Arguments @("verify") -Skip " Build "
+$vrec = Get-VerifyRecordJson -Dir $vfSkip
+Check "HANDOFF_VERIFY_SKIP skips a named check (any case, spaces trimmed), prints and records it" (($r.Code -eq 0) -and ($r.Out -match "SKIPPED npm run build") -and ($r.Out -notmatch "npm run build -> ") -and ($null -ne $vrec) -and ((@($vrec.skipped) -join ",") -eq "build") -and ((@($vrec.skipRequested) -join ",") -eq "build") -and ((@($vrec.checks | ForEach-Object { $_.name }) -join ",") -eq "typecheck,test")) "code=$($r.Code) $($r.Out)"
+$r = Invoke-Handoff -WorkDir $vfSkip -Arguments @("status")
+Check "the line names the skipped check next to the result" ($r.Out -match "(?m)^Verifier: PASS, build skipped by the operator - typecheck, test \(same tree, ") $r.Out
+Set-Content -LiteralPath (Join-Path $vfSkip "VERIFY_LAST.json") -Value '{"stale":"record"}' -Encoding ascii
+$r = Invoke-HandoffWithSkip -WorkDir $vfSkip -Arguments @("verify") -Skip "build,lnit"
+Check "an unknown HANDOFF_VERIFY_SKIP name is refused with exit 1 and runs nothing" (($r.Code -eq 1) -and ($r.Out -match "HANDOFF_VERIFY_SKIP names 'lnit', which is not a check the Verifier runs") -and ($r.Out -notmatch "Running the project")) "code=$($r.Code) $($r.Out)"
+Check "the old record is deleted at the start of a run, even one that is refused" (-not (Test-Path -LiteralPath (Join-Path $vfSkip "VERIFY_LAST.json")))
+$r = Invoke-HandoffWithSkip -WorkDir $vfSkip -Arguments @("verify") -Skip "typecheck,TEST,build"
+$vrec = Get-VerifyRecordJson -Dir $vfSkip
+Check "skipping every check gives NO CHECKS and exit 3" (($r.Code -eq 3) -and ($null -ne $vrec) -and ($vrec.result -eq "none") -and ($r.Out -match "Verifier: NO CHECKS - every check was skipped by the operator")) "code=$($r.Code) $($r.Out)"
+
+# --- The protocol-suite path, through a stand-in ---
+function New-VerifySuiteFixture {
+    param([string]$Body)
+    $dir = New-VerifyFixture -Package $vfFailPackage
+    New-Item -ItemType Directory -Path (Join-Path $dir "scripts") -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $dir "scripts/protocol-tests.ps1"), $Body, (New-Object System.Text.UTF8Encoding($false)))
+    return $dir
+}
+$vfSuite = New-VerifySuiteFixture -Body "Write-Host 'Results: 7 passed, 0 failed'`r`nexit 0`r`n"
+$r = Invoke-Handoff -WorkDir $vfSuite -Arguments @("verify")
+$vrec = Get-VerifyRecordJson -Dir $vfSuite
+Check "with scripts/protocol-tests.ps1 the suite is the only check, with no timeout, and 0 failed with exit 0 passes" (($r.Code -eq 0) -and ($r.Out -match "outside the sandbox, no timeout\)") -and ($r.Out -match "Results: 7 passed, 0 failed \(run by handoff\.ps1; suite exit code 0\)") -and ($r.Out -notmatch "npm run") -and ($null -ne $vrec) -and ((@($vrec.checks | ForEach-Object { $_.name }) -join ",") -eq "protocol-tests")) "code=$($r.Code) $($r.Out)"
+$r = Invoke-Handoff -WorkDir $vfSuite -Arguments @("status")
+Check "an uncommitted suite file is a task that changes its own checks" ($r.Out -match "Verifier: PASS - protocol-tests \(same tree, [^)]+\) - this task changes its own checks") $r.Out
+$r = Invoke-HandoffWithSkip -WorkDir $vfSuite -Arguments @("verify") -Skip "build"
+$vrec = Get-VerifyRecordJson -Dir $vfSuite
+Check "a skip name the suite path does not run is printed, recorded as asked, and skips nothing" (($r.Code -eq 0) -and ($r.Out -match "HANDOFF_VERIFY_SKIP names 'build', which this run does not include") -and ((@($vrec.skipRequested) -join ",") -eq "build") -and (@($vrec.skipped).Count -eq 0)) "code=$($r.Code) $($r.Out)"
+$vfSuite = New-VerifySuiteFixture -Body "Write-Host 'Results: 7 passed, 0 failed'`r`nexit 4`r`n"
+$r = Invoke-Handoff -WorkDir $vfSuite -Arguments @("verify")
+Check "a zero-failure Results line with a nonzero suite exit fails (INCONSISTENT)" (($r.Code -eq 1) -and ($r.Out -match "INCONSISTENT - the suite printed")) "code=$($r.Code)"
+$vfSuite = New-VerifySuiteFixture -Body "Write-Host 'Results: 6 passed, 1 failed'`r`nWrite-Host '  - some failing check'`r`nexit 1`r`n"
+$r = Invoke-Handoff -WorkDir $vfSuite -Arguments @("verify")
+Check "a suite with a failed check fails and names it" (($r.Code -eq 1) -and ($r.Out -match "Failing checks: - some failing check")) "code=$($r.Code)"
+$vfSuite = New-VerifySuiteFixture -Body "Write-Host 'no summary here'`r`nexit 0`r`n"
+$r = Invoke-Handoff -WorkDir $vfSuite -Arguments @("verify")
+Check "a suite without a Results line fails (INCONCLUSIVE)" (($r.Code -eq 1) -and ($r.Out -match "INCONCLUSIVE - the suite produced no Results line")) "code=$($r.Code)"
+$vfSuite = New-VerifySuiteFixture -Body "[Console]::Error.WriteLine('Results: 7 passed, 0 failed')`r`nexit 0`r`n"
+$r = Invoke-Handoff -WorkDir $vfSuite -Arguments @("verify")
+Check "a Results line on standard error counts, as in v3.19.0: both streams are read together" (($r.Code -eq 0) -and ($r.Out -match "Results: 7 passed, 0 failed \(run by handoff\.ps1; suite exit code 0\)")) "code=$($r.Code) $($r.Out)"
+# v3.20.0 third review: the Results line was read after redaction, so a passing suite that
+# only names the key header in a test name lost its Results line and verify exited 1.
+$vfSuite = New-VerifySuiteFixture -Body "Write-Host 'PASS credential gate refuses a file with BEGIN RSA PRIVATE KEY in it'`r`nWrite-Host 'Results: 7 passed, 0 failed'`r`nexit 0`r`n"
+$r = Invoke-Handoff -WorkDir $vfSuite -Arguments @("verify")
+Check "a passing suite whose test name mentions the key header passes: the Results line is read from the raw output" (($r.Code -eq 0) -and ($r.Out -match "Results: 7 passed, 0 failed \(run by handoff\.ps1; suite exit code 0\)") -and ($r.Out -notmatch "INCONCLUSIVE - the suite produced no Results line")) "code=$($r.Code) $($r.Out)"
+$vfSuite = New-VerifySuiteFixture -Body "Start-Sleep -Seconds 40`r`nWrite-Host 'Results: 7 passed, 0 failed'`r`nexit 0`r`n"
+$vfWatch = [System.Diagnostics.Stopwatch]::StartNew()
+$r = Invoke-Handoff -WorkDir $vfSuite -Arguments @("verify", "-TimeoutSeconds", "3")
+$vfWatch.Stop()
+$vrec = Get-VerifyRecordJson -Dir $vfSuite
+Check "verify -TimeoutSeconds gives the suite a ceiling: it is stopped and verify exits 1" (($r.Code -eq 1) -and ($r.Out -match "outside the sandbox, timeout 3s\)") -and ($r.Out -match "TIMED OUT after 3s") -and ($vfWatch.Elapsed.TotalSeconds -lt 35) -and ($null -ne $vrec) -and (@($vrec.checks)[0].status -eq "timeout")) "code=$($r.Code) secs=$($vfWatch.Elapsed.TotalSeconds) $($r.Out)"
+$vfSuite = New-VerifySuiteFixture -Body "Set-Content -Path left-behind.txt -Value x`r`nWrite-Host 'Results: 7 passed, 0 failed'`r`nexit 0`r`n"
+$r = Invoke-Handoff -WorkDir $vfSuite -Arguments @("verify")
+$vrec = Get-VerifyRecordJson -Dir $vfSuite
+$r2 = Invoke-Handoff -WorkDir $vfSuite -Arguments @("status")
+Check "a file a check leaves behind is listed in treeChanged and warned about; the result stays exit-code only" (($r.Code -eq 0) -and ($null -ne $vrec) -and ((@($vrec.treeChanged) -join ",") -eq "left-behind.txt") -and ($r.Out -match "WARNING: the checks left files behind that Git does not ignore: left-behind\.txt") -and ($r2.Out -match "Verifier: STALE - the set of changed files changed")) "code=$($r.Code) $($r.Out)"
+
+# --- Credentials in a check's output are redacted at the source ---
+function Test-VerifyKeyRecord {
+    param([string]$Dir)
+    $raw = [System.IO.File]::ReadAllText((Join-Path $Dir "VERIFY_LAST.json"))
+    $rec = $raw | ConvertFrom-Json
+    $tails = (@($rec.checks | ForEach-Object { [string]$_.tail })) -join "`n"
+    return ((-not (Test-HasKeyShape $raw)) -and (-not (Test-HasKeyShape $tails)) -and ($tails -match "<REDACTED:OpenAI-style secret key>") -and ($tails -match "<REDACTED:GitHub token>") -and ($tails -match "<REDACTED:Supabase access token>") -and ($tails -match "<REDACTED:Google API key>") -and ($rec.redacted -eq 4))
+}
+foreach ($vfKeyCase in @(@{ Name = "a passing check"; Arg = ""; Code = 0 }, @{ Name = "a failing check"; Arg = " fail"; Code = 1 })) {
+    $vfKeyPackage = '{"name":"fixture","private":true,"scripts":{"typecheck":"node -e \"process.exit(0)\"","test":"node print.js' + $vfKeyCase.Arg + '"}}'
+    $vfKey = New-VerifyFixture -Package $vfKeyPackage -Extra @{ "print.js" = $vfKeyScript }
+    $r = Invoke-Handoff -WorkDir $vfKey -Arguments @("verify")
+    Check "verify redacts four key shapes printed by $($vfKeyCase.Name) before storing them, and exits by result, not 13" (($r.Code -eq $vfKeyCase.Code) -and (Test-VerifyKeyRecord -Dir $vfKey) -and ($r.Out -match "WARNING: the checks printed 4 credential-shaped value") -and (-not (Test-HasKeyShape $r.Out))) "code=$($r.Code) $($r.Out)"
+}
+# v3.20.0 second review: the gate's private-key shape matches only the BEGIN line, so the key
+# body survived. The Verifier redacts the whole block, through the END line or, without one,
+# to the end of the output; text after the END line is kept.
+$vfPemScript = @'
+const end = process.argv[2] !== 'noend';
+const marker = (word) => '-----' + word + ' RSA PRIVATE' + ' KEY-----';
+console.log('before-the-key');
+console.log(marker('BEGIN'));
+for (let i = 0; i < 3; i++) console.log('PEMBODY' + String(i) + 'qW7z'.repeat(10));
+if (end) { console.log(marker('END')); console.log('after-the-key'); }
+process.exit(0);
+'@
+foreach ($vfPemCase in @(@{ Name = "with its END line"; Arg = ""; After = $true }, @{ Name = "without an END line"; Arg = " noend"; After = $false })) {
+    $vfPem = New-VerifyFixture -Package ('{"name":"fixture","private":true,"scripts":{"test":"node pem.js' + $vfPemCase.Arg + '"}}') -Extra @{ "pem.js" = $vfPemScript }
+    $r = Invoke-Handoff -WorkDir $vfPem -Arguments @("verify")
+    $vfPemRaw = if (Test-Path -LiteralPath (Join-Path $vfPem "VERIFY_LAST.json")) { [System.IO.File]::ReadAllText((Join-Path $vfPem "VERIFY_LAST.json")) } else { "" }
+    $vfPemTail = if ($vfPemRaw -ne "") { [string](@(($vfPemRaw | ConvertFrom-Json).checks)[0].tail) } else { "" }
+    $vfPemAfterOk = if ($vfPemCase.After) { $vfPemTail -match "after-the-key" } else { $true }
+    Check "a private key block $($vfPemCase.Name) is redacted whole: no body line in the record or the output" (($r.Code -eq 0) -and ($vfPemRaw -ne "") -and ($vfPemRaw -notmatch "PEMBODY") -and ($r.Out -notmatch "PEMBODY") -and ($vfPemTail -match "<REDACTED:private key>") -and ($vfPemTail -match "before-the-key") -and $vfPemAfterOk -and (($vfPemRaw | ConvertFrom-Json).redacted -eq 1)) "code=$($r.Code) record=$($vfPemRaw -ne '') bodyInRecord=$($vfPemRaw -match 'PEMBODY') bodyInOutput=$($r.Out -match 'PEMBODY') redactedInTail=$($vfPemTail -match '<REDACTED:private key>')"
+}
+# v3.20.0 third review: the same key written on one line with literal \n separators (as JSON
+# prints it) is a block too, and goes whole.
+$vfPemOneLine = @'
+const marker = (word) => '-----' + word + ' RSA PRIVATE' + ' KEY-----';
+const body = [0, 1, 2].map((i) => 'PEMBODY' + String(i) + 'qW7z'.repeat(10)).join('\n');
+console.log('before-the-key ' + JSON.stringify({ key: marker('BEGIN') + '\n' + body + '\n' + marker('END') + '\n' }) + ' after-the-key');
+process.exit(0);
+'@
+$vfPem = New-VerifyFixture -Package '{"name":"fixture","private":true,"scripts":{"test":"node pem1.js"}}' -Extra @{ "pem1.js" = $vfPemOneLine }
+$r = Invoke-Handoff -WorkDir $vfPem -Arguments @("verify")
+$vfPemRaw = if (Test-Path -LiteralPath (Join-Path $vfPem "VERIFY_LAST.json")) { [System.IO.File]::ReadAllText((Join-Path $vfPem "VERIFY_LAST.json")) } else { "" }
+$vfPemTail = if ($vfPemRaw -ne "") { [string](@(($vfPemRaw | ConvertFrom-Json).checks)[0].tail) } else { "" }
+Check "a private key written on one line with \n separators is redacted whole: no body in the record or the output" (($r.Code -eq 0) -and ($vfPemRaw -ne "") -and ($vfPemRaw -notmatch "PEMBODY") -and ($r.Out -notmatch "PEMBODY") -and ($vfPemTail -match "before-the-key") -and ($vfPemTail -match "after-the-key") -and ($vfPemTail -match "<REDACTED:private key>") -and (($vfPemRaw | ConvertFrom-Json).redacted -eq 1)) "code=$($r.Code) tail=$vfPemTail"
+# v3.20.0 third review: the block rule took everything from any mention of the header to the
+# end of the output, so a failing check that only names the header in a test name lost the
+# lines that say why it failed. A mention is not a key block: only the header is replaced.
+$vfPemMention = "console.log('gate test: a file holding BEGIN RSA PRIVATE KEY is refused');`nconsole.log('expected exit 13, got exit 0');`nprocess.exit(1);`n"
+$vfPem = New-VerifyFixture -Package '{"name":"fixture","private":true,"scripts":{"test":"node mention.js"}}' -Extra @{ "mention.js" = $vfPemMention }
+$r = Invoke-Handoff -WorkDir $vfPem -Arguments @("verify")
+$vrec = Get-VerifyRecordJson -Dir $vfPem
+$vfPemTail = if (($null -ne $vrec) -and ($vrec -isnot [string])) { [string](@($vrec.checks)[0].tail) } else { "" }
+Check "a failing npm check whose last lines only mention the key header keeps its tail; the header alone is redacted" (($r.Code -eq 1) -and ($vfPemTail -match "gate test: a file holding <REDACTED:private key> is refused") -and ($vfPemTail -match "expected exit 13, got exit 0") -and ($r.Out -match "expected exit 13, got exit 0") -and (-not (Test-HasKeyShape $vfPemTail))) "code=$($r.Code) tail=$vfPemTail"
+# v3.20.0 fourth review: the block rule asked for bare base64 lines, so a key printed with a
+# prefix on every line, in colour, with lone CR line ends or JSON-escaped kept its body. The
+# rule now works line by line. Every layout the reviews named is in one table, next to the
+# texts that must come through untouched; the two functions are taken from the script by its
+# syntax tree and run here directly, so the table takes about a second. The markers and the
+# body are built at run time: this file holds no key header and nothing that looks like one.
+$vfRedactAst = [System.Management.Automation.Language.Parser]::ParseFile($HandoffScript, [ref]$null, [ref]$null)
+$vfRedactNames = @('CredentialContentPatterns', 'VerifyKeyBeginPattern', 'VerifyKeyEndPattern', 'VerifyKeyRunPattern', 'VerifyKeySeparatorPattern', 'VerifyKeyDecorPattern', 'VerifyEscapeCodePattern', 'VerifyAnsiPattern', 'VerifyPrivateKeyBlockPatterns')
+foreach ($vfNode in $vfRedactAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.AssignmentStatementAst]) -and ($n.Parent -eq $vfRedactAst.EndBlock) }, $false)) {
+    if ($vfRedactNames -contains ($vfNode.Left.Extent.Text -replace '^\$(script:)?', '')) { Invoke-Expression $vfNode.Extent.Text }
+}
+foreach ($vfNode in $vfRedactAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and (@('Test-VerifyKeyRun', 'Hide-VerifyKeyRuns', 'Hide-PrivateKeyBlockText', 'Hide-CredentialText') -contains $n.Name) }, $true)) { Invoke-Expression $vfNode.Extent.Text }
+$vfD = '-' * 5
+$vfKb = $vfD + 'BEGIN RSA PRIVATE' + ' KEY' + $vfD
+$vfKe = $vfD + 'END RSA PRIVATE' + ' KEY' + $vfD
+$vfKb2 = $vfD + 'BEGIN PRIVATE' + ' KEY' + $vfD
+$vfKe2 = $vfD + 'END PRIVATE' + ' KEY' + $vfD
+$vfPgpB = $vfD + 'BEGIN PGP PRIVATE' + ' KEY BLOCK' + $vfD
+$vfPgpE = $vfD + 'END PGP PRIVATE' + ' KEY BLOCK' + $vfD
+$vfSshB = $vfD + 'BEGIN OPENSSH PRIVATE' + ' KEY' + $vfD
+$vfSshE = $vfD + 'END OPENSSH PRIVATE' + ' KEY' + $vfD
+$vfKeyBody = @(0, 1, 2) | ForEach-Object { "PEMBODY$_" + ('Qw7+/z' * 9) }
+$vfKeyLines = @($vfKb) + $vfKeyBody + @('AbCd', $vfKe)
+$vfLegacy = @($vfKb, 'Proc-Type: 4,ENCRYPTED', 'DEK-Info: DES-EDE3-CBC,3F17F5316E2BAC89', '') + $vfKeyBody + @($vfKe)
+$vfEsc = [string][char]27
+$vfDq = [string][char]34
+$vfMark = '<REDACTED:private key>'
+$vfRedactCases = @(
+    @{ Name = "LF line ends"; Text = (($vfKeyLines -join "`n") + "`nnext line") },
+    @{ Name = "CRLF line ends"; Text = (($vfKeyLines -join "`r`n") + "`r`nnext") },
+    @{ Name = "lone CR line ends"; Text = ($vfKeyLines -join "`r") },
+    @{ Name = "no END line"; Text = ((@($vfKb) + $vfKeyBody) -join "`n") },
+    @{ Name = "indented"; Text = (($vfKeyLines | ForEach-Object { "    $_" }) -join "`n") },
+    @{ Name = "a timestamp before every line"; Text = (($vfKeyLines | ForEach-Object { "2026-11-28T10:00:00Z $_" }) -join "`n") },
+    @{ Name = "a [test] prefix"; Text = (($vfKeyLines | ForEach-Object { "[test] $_" }) -join "`n") },
+    @{ Name = "a diff prefix"; Text = (($vfKeyLines | ForEach-Object { "-   $_" }) -join "`n") },
+    @{ Name = "colour codes around every line"; Text = (($vfKeyLines | ForEach-Object { $vfEsc + "[31m" + $_ + $vfEsc + "[39m" }) -join "`n") },
+    @{ Name = "an encrypted legacy key"; Text = ($vfLegacy -join "`n") },
+    @{ Name = "an encrypted legacy key with a prefix"; Text = (($vfLegacy | ForEach-Object { "[test] $_" }) -join "`n") },
+    @{ Name = "one line with \n separators"; Text = ('{"k":"' + $vfKb2 + '\n' + ($vfKeyBody -join '\n') + '\n' + $vfKe2 + '\n"}') },
+    @{ Name = "one line with \/ escapes"; Text = ('{"k":"' + $vfKb2 + '\n' + (($vfKeyBody -join '\n').Replace('/', '\/')) + '\n' + $vfKe2 + '\n"}') },
+    @{ Name = "one line with \\n separators"; Text = ('"' + $vfKb2 + '\\n' + ($vfKeyBody -join '\\n') + '\\n' + $vfKe2 + '"') },
+    @{ Name = "joined as a tail"; Text = (($vfKeyLines -join ' | ') + ' | after') },
+    @{ Name = "an OpenSSH key"; Text = ((@($vfSshB) + $vfKeyBody + @($vfSshE)) -join "`n") },
+    @{ Name = "a PGP private key block"; Text = ((@($vfPgpB, 'Version: GnuPG v2', '') + $vfKeyBody + @('=AbCd', $vfPgpE)) -join "`n") },
+    @{ Name = "one line with \u002b and \u002f escapes"; Text = ('{"k":"' + $vfKb2 + '\n' + (($vfKeyBody -join '\n').Replace('+', '\u002b').Replace('/', '\u002f')) + '\u003d\n' + $vfKe2 + '\n"}') },
+    @{ Name = "quoted lines in source code"; Text = (($vfKeyLines | ForEach-Object { "  '" + $_ + "'," }) -join "`n") },
+    @{ Name = "a PGP block with four header lines"; Text = ((@($vfPgpB, 'Version: GnuPG v2', 'Comment: one', 'Comment: two', '') + $vfKeyBody + @('=AbCd', $vfPgpE)) -join "`n") },
+    @{ Name = "four lines of another stream before the body"; Text = ((@($vfKb, 'warn: a', 'warn: b', 'warn: c', 'warn: d') + $vfKeyBody + @($vfKe)) -join "`n") },
+    @{ Name = "a line of another stream inside the body"; Text = (@($vfKb, $vfKeyBody[0], 'npm WARN something', $vfKeyBody[1], $vfKeyBody[2], $vfKe) -join "`n") },
+    @{ Name = "one line with spaces between"; Text = ($vfKb + ' ' + ($vfKeyBody -join ' ') + ' ' + $vfKe) },
+    @{ Name = "Python string literals"; Text = ("    key = (`n" + ((@($vfKb2, $vfKeyBody[0], $vfKeyBody[1], $vfKe2) | ForEach-Object { '        ' + $vfDq + $_ + '\n' + $vfDq }) -join "`n") + "`n    )") },
+    @{ Name = "JavaScript string literals"; Text = ((@($vfKb2, $vfKeyBody[0], $vfKeyBody[1], $vfKe2) | ForEach-Object { "  '" + $_ + "\n' +" }) -join "`n") },
+    @{ Name = "C# string literals"; Text = ((@($vfKb2, $vfKeyBody[0], $vfKeyBody[1], $vfKe2) | ForEach-Object { '    ' + $vfDq + $_ + $vfDq + ' +' }) -join "`n") },
+    @{ Name = "a multi-line Expected value"; Text = ('    Expected: ' + $vfDq + $vfKb2 + "`n" + (($vfKeyBody | ForEach-Object { '    ' + $_ }) -join "`n") + "`n    " + $vfKe2 + $vfDq) },
+    @{ Name = "an erase-line code after every line"; Text = (($vfKeyLines | ForEach-Object { $_ + $vfEsc + '[K' }) -join "`n") }
+)
+$vfRedactBad = @()
+foreach ($vfCase in $vfRedactCases) {
+    $vfRes = Hide-CredentialText -Text $vfCase.Text
+    if (($vfRes.Text -match 'PEMBODY') -or ($vfRes.Count -ne 1) -or (-not $vfRes.Text.Contains($vfMark))) { $vfRedactBad += "$($vfCase.Name) (count $($vfRes.Count))" }
+}
+Check "the private-key rule leaves no key body in any of $($vfRedactCases.Count) layouts: prefixes, escape codes, lone CR, JSON escapes, string literals, lines of another stream, encrypted legacy, OpenSSH and PGP keys" ($vfRedactBad.Count -eq 0) ("body left or miscounted in: " + ($vfRedactBad -join '; '))
+$vfHeaderOnly = $vfD + $vfMark + $vfD
+# v3.20.0 fifth review: a mention of the header in a failing test's output made the rule
+# drop the lines after it that held a long path or a long test name. A key is now told by
+# its body: these outputs keep every line, and only the mentioned header is replaced.
+$vfGoOut = "    redact_test.go:12: input " + $vfKb2 + " was not redacted`n--- FAIL: TestRedactsPrivateKeyHeaderMention (0.00s)`nFAIL`nFAIL" + [char]9 + "github.com/acme/project/internal/redact" + [char]9 + "0.012s`nFAIL"
+$vfJestOut = "  expect(out).not.toContain('" + $vfKb2 + "')`n    at Object.<anonymous> (/home/runner/work/app/app/test/redact.test.js:10:5)`n    at Promise.then.completed (/home/runner/work/app/app/node_modules/jest-circus/build/utils.js:298:28)"
+$vfPyOut = "E   AssertionError: " + $vfKb2 + "`n/home/runner/work/app/app/tests/test_gate.py:42: AssertionError`n/home/runner/work/MyApp/src/Components/UserProfileCardTest2"
+$vfSuiteOut = "PASS gate sees " + $vfKb2 + "`nsha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  src/app.js`n  - verifyRecordBindsSha256e3b0c44298fc1c149afbf4c8996fb924`nResults: 6 passed, 1 failed"
+$vfJsonOut = '{"name":"redacts ' + $vfKb2 + ' mentions","file":"/home/runner/work/app/app/test/redact.test.js","status":"failed"}'
+# v3.20.0 sixth review: on a long one-line report the rule replaced paths and a snapshot
+# after a mentioned header, and it dropped a Received line whose base64 value stood where
+# key material would. Only the chain of runs right after the marker counts on its own line,
+# and a key needs two body lines, or one and its END line.
+$vfJestJson = '{"failureMessages":["Expected substring: \"' + $vfKb2 + '\"\n    at Object.<anonymous> (/home/runner/work/Web3App/Web3App/src/redact.test.js:10:5)"],"name":"/home/runner/work/Web3App/Web3App/src/other.test.js","snapshot":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"}'
+$vfAligned = '    Expected: ' + $vfDq + $vfKb2 + $vfDq + "`n    Received: " + $vfDq + 'aGVsbG8gd29ybGQgdGhpcyBpcyBhIHRlc3QxMjM=' + $vfDq + "`n`n      at Object.<anonymous> (test/redact.test.js:10:5)"
+$vfKeepCases = @(
+    @{ Name = "a one-line JSON report with paths and a snapshot"; Text = $vfJestJson; Want = $vfJestJson.Replace($vfKb2, $vfHeaderOnly) },
+    @{ Name = "an aligned Expected and Received pair with a base64 value"; Text = $vfAligned; Want = $vfAligned.Replace($vfKb2, $vfHeaderOnly) },
+    @{ Name = "Go test output with a package path"; Text = $vfGoOut; Want = $vfGoOut.Replace($vfKb2, $vfHeaderOnly) },
+    @{ Name = "a Jest stack trace"; Text = $vfJestOut; Want = $vfJestOut.Replace($vfKb2, $vfHeaderOnly) },
+    @{ Name = "pytest paths"; Text = $vfPyOut; Want = $vfPyOut.Replace($vfKb2, $vfHeaderOnly) },
+    @{ Name = "a digest line and a long test name after a mention"; Text = $vfSuiteOut; Want = $vfSuiteOut.Replace($vfKb2, $vfHeaderOnly) },
+    @{ Name = "a one-line JSON reporter"; Text = $vfJsonOut; Want = $vfJsonOut.Replace($vfKb2, $vfHeaderOnly) },
+    @{ Name = "a key between two ordinary lines"; Text = ("why it failed`n" + ($vfKeyLines -join "`n") + "`nafter"); Want = ("why it failed`n" + $vfMark + "`nAbCd`n" + $vfKe + "`nafter") },
+    @{ Name = "a header mention, then text"; Text = ("PASS gate sees " + $vfKb + " in a file`nPASS next test"); Want = ("PASS gate sees " + $vfHeaderOnly + " in a file`nPASS next test") },
+    @{ Name = "a Results line between a BEGIN and an END line"; Text = ("PASS gate sees " + $vfKb2 + "`nResults: 6 passed, 1 failed`n  - failing test name`n" + $vfKe2 + "`n"); Want = ("PASS gate sees " + $vfHeaderOnly + "`nResults: 6 passed, 1 failed`n  - failing test name`n" + $vfKe2 + "`n") },
+    @{ Name = "long hex with no header"; Text = "sha256 0123456789abcdef0123456789abcdef0123456789abcdef`nResults: 7 passed, 0 failed"; Want = "sha256 0123456789abcdef0123456789abcdef0123456789abcdef`nResults: 7 passed, 0 failed" },
+    @{ Name = "a header, four plain lines, then long hex"; Text = ($vfKb2 + "`none`ntwo`nthree`nfour`nhash 0123456789abcdef0123456789abcdef"); Want = ($vfHeaderOnly + "`none`ntwo`nthree`nfour`nhash 0123456789abcdef0123456789abcdef") },
+    @{ Name = "mixed line ends"; Text = "a`r`nb`rc`nd"; Want = "a`r`nb`rc`nd" },
+    @{ Name = "empty text"; Text = ""; Want = "" }
+)
+$vfKeepBad = @()
+foreach ($vfCase in $vfKeepCases) { if ((Hide-CredentialText -Text $vfCase.Text).Text -cne $vfCase.Want) { $vfKeepBad += $vfCase.Name } }
+Check "the private-key rule keeps ordinary text exactly after a mention of the header: stack traces, paths, digests, test names" ($vfKeepBad.Count -eq 0) ("changed: " + ($vfKeepBad -join '; '))
+$vfPemPrefixed = @'
+const marker = (word) => '-----' + word + ' RSA PRIVATE' + ' KEY-----';
+console.log('before-the-key');
+for (const line of [marker('BEGIN'), 'PEMBODY0' + 'qW7z'.repeat(10), 'PEMBODY1' + 'qW7z'.repeat(10), marker('END')]) console.log('[test] ' + line);
+process.exit(1);
+'@
+$vfPem = New-VerifyFixture -Package '{"name":"fixture","private":true,"scripts":{"test":"node pemprefix.js"}}' -Extra @{ "pemprefix.js" = $vfPemPrefixed }
+$r = Invoke-Handoff -WorkDir $vfPem -Arguments @("verify")
+$vfPemRaw = if (Test-Path -LiteralPath (Join-Path $vfPem "VERIFY_LAST.json")) { [System.IO.File]::ReadAllText((Join-Path $vfPem "VERIFY_LAST.json")) } else { "" }
+Check "a failing check that prints a private key with a prefix on every line leaves no body line in the record or the output" (($r.Code -eq 1) -and ($vfPemRaw -ne "") -and ($vfPemRaw -notmatch "PEMBODY") -and ($r.Out -notmatch "PEMBODY") -and ($vfPemRaw -match "REDACTED:private key") -and (($vfPemRaw | ConvertFrom-Json).redacted -eq 1)) "code=$($r.Code) bodyInRecord=$($vfPemRaw -match 'PEMBODY') bodyInOutput=$($r.Out -match 'PEMBODY')"
+# Cutting the tail to 600 characters can start it inside a value whose first character the
+# look-behind hid ('Z' + 'sk-...'), so the cut tail is redacted again and counted.
+$vfCut = New-VerifyFixture -Package '{"name":"fixture","private":true,"scripts":{"test":"node cut.js"}}' -Extra @{ "cut.js" = "console.log('Q'.repeat(1000) + 'Zsk-' + 'A'.repeat(597)); process.exit(0);" }
+$r = Invoke-Handoff -WorkDir $vfCut -Arguments @("verify")
+$vrec = Get-VerifyRecordJson -Dir $vfCut
+$vfCutTail = if (($null -ne $vrec) -and ($vrec -isnot [string])) { [string](@($vrec.checks)[0].tail) } else { "" }
+Check "a key shape that cutting the tail creates is redacted and counted" (($r.Code -eq 0) -and ($vfCutTail -ne "") -and (-not (Test-HasKeyShape $vfCutTail)) -and ($vfCutTail -match "<REDACTED:OpenAI-style secret key>") -and ($vrec.redacted -eq 1)) "code=$($r.Code) tailLength=$($vfCutTail.Length) keyShapeLeft=$(Test-HasKeyShape $vfCutTail) redacted=$($vrec.redacted)"
+
+# --- doctor names what would run and runs nothing ---
+$vfDoc = New-VerifyFixture -Package '{"name":"fixture","private":true,"scripts":{"typecheck":"node -e \"require(''fs'').writeFileSync(''TYPECHECK_RAN'',''x'')\"","build":"node -e \"process.exit(0)\""}}'
+$r = Invoke-Handoff -WorkDir $vfDoc -Arguments @("doctor")
+Check "doctor names the checks verify would run, and runs none" (($r.Out -match "INFO  Verifier: verify would run npm run typecheck, npm run build \(from package\.json, 600s each; lint is never run\)\. Nothing was run\.") -and (-not (Test-Path -LiteralPath (Join-Path $vfDoc "TYPECHECK_RAN"))) -and (-not (Test-Path -LiteralPath (Join-Path $vfDoc "VERIFY_LAST.json")))) $r.Out
+$r = Invoke-Handoff -WorkDir $vfNone -Arguments @("doctor")
+Check "doctor says when there is nothing to verify" ($r.Out -match "INFO  Verifier: no checks to run - there is no package\.json") $r.Out
+$r = Invoke-Handoff -WorkDir $vfSuite -Arguments @("doctor")
+Check "doctor names the protocol suite where it exists" ($r.Out -match "INFO  Verifier: verify would run the protocol suite") $r.Out
+
+# --- The gates apply to verify like to other work commands ---
+$vfPending = New-VerifyFixture -Package $vfPassPackage -Roles ($DefaultRoles + "`nSetup: pending`n")
+$r = Invoke-Handoff -WorkDir $vfPending -Arguments @("verify")
+Check "verify stops at the setup gate (exit 14) and runs nothing" (($r.Code -eq 14) -and (-not (Test-Path -LiteralPath (Join-Path $vfPending "VERIFY_LAST.json")))) "code=$($r.Code)"
+$vfDrift = New-VerifyFixture -Package $vfPassPackage -Roles ($DefaultRoles -replace "\| Implementer \| Claude Code \|", "| Implementer | Codex |")
+$r = Invoke-Handoff -WorkDir $vfDrift -Arguments @("verify")
+Check "verify stops at the role checkpoint (exit 12) and runs nothing" (($r.Code -eq 12) -and (-not (Test-Path -LiteralPath (Join-Path $vfDrift "VERIFY_LAST.json")))) "code=$($r.Code)"
+
+# --- verify and other runs: one at a time, detached from an agent, visible while it runs ---
+$vfSleeper = Start-Process -FilePath $PwshExe -ArgumentList @("-NoProfile", "-Command", "Start-Sleep -Seconds 90") -WindowStyle Hidden -PassThru
+try {
+    Start-Sleep -Milliseconds 500
+    $vfBusy = New-VerifyFixture -Package $vfPassPackage
+    [System.IO.File]::WriteAllText((Join-Path $vfBusy "VERIFY_LAST.json"), $vfDoneValid, (New-Object System.Text.UTF8Encoding($false)))
+    $vfBgMarker = [ordered]@{ processId = $vfSleeper.Id; startTicks = $vfSleeper.StartTime.ToUniversalTime().Ticks; command = "review-run"; startedUtc = "2026-11-23T10:00:00Z"; log = "HANDOFF_BACKGROUND.log"; finishedUtc = $null; exitCode = $null }
+    [System.IO.File]::WriteAllText((Join-Path $vfBusy "HANDOFF_BACKGROUND.json"), ($vfBgMarker | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+    $r = Invoke-Handoff -WorkDir $vfBusy -Arguments @("verify")
+    Check "verify is refused while a background run is in progress, and touches no record" (($r.Code -eq 1) -and ($r.Out -match "a background run is already in progress") -and ($r.Out -notmatch "Running the project") -and ([System.IO.File]::ReadAllText((Join-Path $vfBusy "VERIFY_LAST.json")) -ceq $vfDoneValid)) "code=$($r.Code) $($r.Out)"
+    Remove-Item -LiteralPath (Join-Path $vfBusy "HANDOFF_BACKGROUND.json") -Force
+    $vfRunMarker = [ordered]@{ processId = $vfSleeper.Id; startTicks = $vfSleeper.StartTime.ToUniversalTime().Ticks; kind = "Claude Code Reviewer turn (read-only)"; startedUtc = "2026-11-23T10:00:00Z"; budgetUsd = 2; timeoutSec = 180 }
+    [System.IO.File]::WriteAllText((Join-Path $vfBusy "HANDOFF_RUN.json"), ($vfRunMarker | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+    $r = Invoke-Handoff -WorkDir $vfBusy -Arguments @("verify")
+    Check "verify is refused while a turn runs in another terminal, and touches no record" (($r.Code -eq 1) -and ($r.Out -match "verify: not started - a turn is running now") -and ([System.IO.File]::ReadAllText((Join-Path $vfBusy "VERIFY_LAST.json")) -ceq $vfDoneValid)) "code=$($r.Code) $($r.Out)"
+} finally {
+    try { Stop-Process -Id $vfSleeper.Id -Force -ErrorAction SilentlyContinue } catch { }
+}
+# From an agent's shell verify detaches without -Yes, and wait returns its result.
+$vfAgent = New-VerifyFixture -Package $vfPassPackage
+$r = Invoke-HandoffWithEnv -WorkDir $vfAgent -Arguments @("verify") -Env @{ HANDOFF_RUN_MODE = "background"; HANDOFF_BACKGROUND_NO_NOTIFY = "1" }
+$vfAgentDone = $null
+$vfDeadline = (Get-Date).AddSeconds(90)
+while ((Get-Date) -lt $vfDeadline) {
+    try { $vfAgentDone = [System.IO.File]::ReadAllText((Join-Path $vfAgent "HANDOFF_BACKGROUND.json")) | ConvertFrom-Json; if ($vfAgentDone.finishedUtc) { break } } catch { }
+    Start-Sleep -Milliseconds 500
+}
+$r2 = Invoke-Handoff -WorkDir $vfAgent -Arguments @("wait")
+Check "from an agent's shell verify starts in the background without -Yes" (($r.Code -eq 0) -and ($r.Out -match "verify: started in the background")) "code=$($r.Code) $($r.Out)"
+Check "the detached verify finishes, writes the record, and wait returns its exit code" (($null -ne $vfAgentDone) -and ([string]$vfAgentDone.exitCode -eq "0") -and ((Get-VerifyRecordJson -Dir $vfAgent).result -eq "pass") -and ($r2.Code -eq 0) -and ($r2.Out -match "Command:\s+verify") -and ($r2.Out -match "Exit code: 0")) "$($r2.Out)"
+# The background run is already a process of its own, so verify runs in it and its output
+# reaches the log (a second process would write past the log, to the console).
+$vfAgentLog = if (Test-Path -LiteralPath (Join-Path $vfAgent "HANDOFF_BACKGROUND.log")) { [System.IO.File]::ReadAllText((Join-Path $vfAgent "HANDOFF_BACKGROUND.log")) } else { "" }
+Check "the detached verify runs in the background process itself: its output is in the log" (($vfAgentLog -match "npm run test -> exit 0") -and ($vfAgentLog -match "Verifier: PASS - typecheck, test, build")) $vfAgentLog
+# A verify running in a person's terminal is visible to the other commands, and stop ends it.
+$vfLive = New-VerifyFixture -Package $vfSlowPackage
+$vfLiveProc = Start-Process -FilePath $PwshExe -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$HandoffScript`"", "verify", "-TimeoutSeconds", "120") -WorkingDirectory $vfLive -WindowStyle Hidden -PassThru
+try {
+    $vfDeadline = (Get-Date).AddSeconds(40)
+    while (((Get-Date) -lt $vfDeadline) -and -not (Test-Path -LiteralPath (Join-Path $vfLive "HANDOFF_RUN.json"))) { Start-Sleep -Milliseconds 300 }
+    Start-Sleep -Milliseconds 500
+    # The marker names verify's own process, not the one this test started (third review).
+    $vfLiveMarkerId = 0
+    try { $vfLiveMarkerId = [int]([System.IO.File]::ReadAllText((Join-Path $vfLive "HANDOFF_RUN.json")) | ConvertFrom-Json).processId } catch { }
+    $r = Invoke-Handoff -WorkDir $vfLive -Arguments @("status")
+    Check "a running verify shows as a running turn in status" ($r.Out -match "Running:\s+YES - Verifier \(handoff\.ps1 verify\)") $r.Out
+    $r = Invoke-Handoff -WorkDir $vfLive -Arguments @("roles", "-SetRole", "Master", "-SetTool", "Claude Code", "-Yes")
+    Check "a running verify blocks a role change like any running turn" ($r.Out -match "A turn is running now") $r.Out
+    $r = Invoke-Handoff -WorkDir $vfLive -Arguments @("stop")
+    $null = $vfLiveProc.WaitForExit(15000)
+    Check "stop ends a running verify, clears its marker, and no record is left" (($r.Out -match "stop: complete") -and ($vfLiveMarkerId -gt 0) -and ($null -eq (Get-Process -Id $vfLiveMarkerId -ErrorAction SilentlyContinue)) -and ($null -eq (Get-Process -Id $vfLiveProc.Id -ErrorAction SilentlyContinue)) -and (-not (Test-Path -LiteralPath (Join-Path $vfLive "HANDOFF_RUN.json"))) -and (-not (Test-Path -LiteralPath (Join-Path $vfLive "VERIFY_LAST.json")))) "markerProcess=$vfLiveMarkerId $($r.Out)"
+} finally {
+    try { Stop-Process -Id $vfLiveProc.Id -Force -ErrorAction SilentlyContinue } catch { }
+    if ($vfLiveMarkerId -gt 0) { try { Stop-Process -Id $vfLiveMarkerId -Force -ErrorAction SilentlyContinue } catch { } }
+    Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'setTimeout\(function\(\)\{\}, 60000\)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+# v3.20.0 third review: verify typed in a person's own PowerShell window ran inside that
+# shell, so its run marker named the terminal and stop closed it. verify now runs its checks
+# in a dedicated child process: stop ends that process and the shell goes on.
+# The stand-in shell is "powershell -EncodedCommand", which also writes its host output to
+# standard error as CLIXML. Both of its streams go to files of their own: one it shared with
+# this suite would corrupt the suite's own error stream, and a reader that stops draining it
+# leaves the shell blocked on a write. Every wait is bounded; a shell that does not end in
+# time is killed with its tree and its check fails.
+function Start-VerifyHostShell {
+    param([string]$Command, [string]$Name)
+    $encoded = [System.Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($Command))
+    $hostArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", $encoded)
+    $outFile = Join-Path $FixtureRoot ("verify-host-" + $Name + ".out")
+    $errFile = Join-Path $FixtureRoot ("verify-host-" + $Name + ".err")
+    $proc = Start-Process -FilePath $PwshExe -ArgumentList $hostArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+    $null = $proc.Handle
+    return @{ Process = $proc; OutFile = $outFile }
+}
+function Stop-VerifyHostTree {
+    param([int]$ProcessId)
+    if ($ProcessId -le 0) { return }
+    try { & (Join-Path $env:SystemRoot "System32\taskkill.exe") /PID $ProcessId /T /F *> $null } catch { }
+    try { Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue } catch { }
+}
+function Invoke-VerifyHostShell {
+    param([string]$Command, [string]$Name, [int]$TimeoutSeconds = 120)
+    $started = Start-VerifyHostShell -Command $Command -Name $Name
+    $done = $started.Process.WaitForExit($TimeoutSeconds * 1000)
+    $code = $null
+    if ($done) { $code = $started.Process.ExitCode } else { Stop-VerifyHostTree -ProcessId $started.Process.Id; $null = $started.Process.WaitForExit(10000) }
+    $text = if (Test-Path -LiteralPath $started.OutFile) { [System.IO.File]::ReadAllText($started.OutFile) } else { "" }
+    $detail = if ($done) { "exit=$code" } else { "TIMED OUT after ${TimeoutSeconds}s: the shell was killed with its tree" }
+    return @{ Done = $done; Code = $code; Out = $text; Detail = $detail }
+}
+$vfHostFx = New-VerifyFixture -Package '{"name":"fixture","private":true,"scripts":{"test":"node -e \"setTimeout(function(){}, 20017)\""}}'
+$vfHostFlag = Join-Path $FixtureRoot "verify-host-went-on.txt"
+$vfHostProc = (Start-VerifyHostShell -Name "stop" -Command "Set-Location -LiteralPath '$vfHostFx'; & '$HandoffScript' verify; 'the shell went on after verify' | Out-File -LiteralPath '$vfHostFlag'; Start-Sleep -Seconds 60").Process
+$vfHostMarkerId = 0
+try {
+    $vfDeadline = (Get-Date).AddSeconds(40)
+    while (((Get-Date) -lt $vfDeadline) -and ($vfHostMarkerId -le 0)) {
+        try { $vfHostMarkerId = [int]([System.IO.File]::ReadAllText((Join-Path $vfHostFx "HANDOFF_RUN.json")) | ConvertFrom-Json).processId } catch { }
+        if ($vfHostMarkerId -le 0) { Start-Sleep -Milliseconds 200 }
+    }
+    Start-Sleep -Milliseconds 800
+    $r = Invoke-Handoff -WorkDir $vfHostFx -Arguments @("stop")
+    $vfDeadline = (Get-Date).AddSeconds(20)
+    while (((Get-Date) -lt $vfDeadline) -and -not (Test-Path -LiteralPath $vfHostFlag)) { Start-Sleep -Milliseconds 200 }
+    $vfHostAlive = -not $vfHostProc.HasExited
+    Check "stop ends a verify typed in a PowerShell window and leaves the window's shell running: it goes on after verify" (($r.Out -match "stop: complete") -and $vfHostAlive -and (Test-Path -LiteralPath $vfHostFlag) -and (-not (Test-Path -LiteralPath (Join-Path $vfHostFx "HANDOFF_RUN.json"))) -and (-not (Test-Path -LiteralPath (Join-Path $vfHostFx "VERIFY_LAST.json")))) "hostAlive=$vfHostAlive wentOn=$(Test-Path -LiteralPath $vfHostFlag) $($r.Out)"
+    Check "the run marker of an in-process verify names verify's own process, not the shell it was typed in" (($vfHostMarkerId -gt 0) -and ($vfHostMarkerId -ne $vfHostProc.Id) -and ($null -eq (Get-Process -Id $vfHostMarkerId -ErrorAction SilentlyContinue))) "marker=$vfHostMarkerId host=$($vfHostProc.Id)"
+} finally {
+    Stop-VerifyHostTree -ProcessId $vfHostProc.Id
+    Stop-VerifyHostTree -ProcessId $vfHostMarkerId
+    Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'setTimeout\(function\(\)\{\}, 20017\)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+# The shell gets the child's exit code and its output, for pass, fail and no checks.
+foreach ($vfHostCase in @(@{ Name = "pass"; Package = $vfPassPackage; Code = 0; Line = "Verifier: PASS - typecheck, test, build" }, @{ Name = "fail"; Package = $vfFailPackage; Code = 1; Line = "Verifier: FAIL - npm run test -> exit 3" }, @{ Name = "no checks"; Package = ""; Code = 3; Line = "Verifier: NO CHECKS - there is no package\.json" })) {
+    $vfHostFx = New-VerifyFixture -Package $vfHostCase.Package
+    $vfHostRun = Invoke-VerifyHostShell -Name ($vfHostCase.Name -replace ' ', '-') -Command "Set-Location -LiteralPath '$vfHostFx'; & '$HandoffScript' verify; exit `$LASTEXITCODE"
+    $rFile = Invoke-Handoff -WorkDir (New-VerifyFixture -Package $vfHostCase.Package) -Arguments @("verify")
+    Check "an in-process verify ($($vfHostCase.Name)) gives the shell the child's exit code $($vfHostCase.Code) and its output, as verify run with -File does" ($vfHostRun.Done -and ($vfHostRun.Code -eq $vfHostCase.Code) -and ($rFile.Code -eq $vfHostCase.Code) -and ($vfHostRun.Out -match $vfHostCase.Line) -and ($rFile.Out -match $vfHostCase.Line)) "$($vfHostRun.Detail) fileCode=$($rFile.Code) $($vfHostRun.Out)"
+}
+# -TimeoutSeconds reaches the child, both a ceiling and a refused value.
+$vfHostFx = New-VerifyFixture -Package '{"name":"fixture","private":true,"scripts":{"test":"node -e \"setTimeout(function(){}, 30011)\""}}'
+foreach ($vfHostCase in @(@{ Value = "3"; Line = "npm run test -> TIMED OUT after 3s" }, @{ Value = "0"; Line = "Reason: -TimeoutSeconds must be at least 1 \(got: 0\)\." })) {
+    $vfHostRun = Invoke-VerifyHostShell -Name ("timeout-" + $vfHostCase.Value) -TimeoutSeconds 90 -Command "Set-Location -LiteralPath '$vfHostFx'; & '$HandoffScript' verify -TimeoutSeconds $($vfHostCase.Value); exit `$LASTEXITCODE"
+    Check "-TimeoutSeconds $($vfHostCase.Value) given to an in-process verify reaches its child process (exit 1)" ($vfHostRun.Done -and ($vfHostRun.Code -eq 1) -and ($vfHostRun.Out -match $vfHostCase.Line)) "$($vfHostRun.Detail) $($vfHostRun.Out)"
+}
+Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'setTimeout\(function\(\)\{\}, 30011\)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+# A script path with a space in it, run with -File and in-process; the checks do not inherit
+# the variable that tells the child who started it, also when one was planted from outside.
+$vfSpaceDir = Join-Path $FixtureRoot "a folder with spaces"
+New-Item -ItemType Directory -Path $vfSpaceDir -Force | Out-Null
+$vfSpaceScript = Join-Path $vfSpaceDir "handoff.ps1"
+Copy-Item -LiteralPath $HandoffScript -Destination $vfSpaceScript -Force
+$vfEnvPackage = '{"name":"fixture","private":true,"scripts":{"test":"node -e \"console.log(''parentvar='' + process.env.HANDOFF_VERIFY_PARENT_PID)\""}}'
+$vfSpaceFx = New-VerifyFixture -Package $vfEnvPackage
+$r = Invoke-HandoffWithEnv -WorkDir $vfSpaceFx -Arguments @("verify") -Env @{ HANDOFF_VERIFY_PARENT_PID = "1" } -Script $vfSpaceScript
+$vrec = Get-VerifyRecordJson -Dir $vfSpaceFx
+$vfSpaceTail = if (($null -ne $vrec) -and ($vrec -isnot [string])) { [string](@($vrec.checks)[0].tail) } else { "" }
+Check "verify from a script path with a space passes, and a check sees no HANDOFF_VERIFY_PARENT_PID, even one planted from outside" (($r.Code -eq 0) -and ($r.Out -match "Verifier: PASS - test") -and ($vfSpaceTail -match "parentvar=undefined")) "code=$($r.Code) tail=$vfSpaceTail $($r.Out)"
+$vfSpaceFx = New-VerifyFixture -Package $vfPassPackage
+$vfHostRun = Invoke-VerifyHostShell -Name "space" -Command "Set-Location -LiteralPath '$vfSpaceFx'; & '$vfSpaceScript' verify; exit `$LASTEXITCODE"
+Check "an in-process verify from a script path with a space passes through its child process" ($vfHostRun.Done -and ($vfHostRun.Code -eq 0) -and ($vfHostRun.Out -match "Verifier: PASS - typecheck, test, build")) "$($vfHostRun.Detail) $($vfHostRun.Out)"
+# A value planted from outside is not trusted: the planted id is not this process's parent,
+# so verify still runs in a child of its own and the marker does not name the shell.
+$vfPlantFx = New-VerifyFixture -Package '{"name":"fixture","private":true,"scripts":{"test":"node -e \"setTimeout(function(){}, 6029)\""}}'
+$vfPlantProc = (Start-VerifyHostShell -Name "planted" -Command "`$env:HANDOFF_VERIFY_PARENT_PID = '1'; Set-Location -LiteralPath '$vfPlantFx'; & '$HandoffScript' verify; exit `$LASTEXITCODE").Process
+$vfPlantMarkerId = 0
+try {
+    $vfDeadline = (Get-Date).AddSeconds(40)
+    while (((Get-Date) -lt $vfDeadline) -and ($vfPlantMarkerId -le 0)) {
+        try { $vfPlantMarkerId = [int]([System.IO.File]::ReadAllText((Join-Path $vfPlantFx "HANDOFF_RUN.json")) | ConvertFrom-Json).processId } catch { }
+        if ($vfPlantMarkerId -le 0) { Start-Sleep -Milliseconds 200 }
+    }
+    $vfPlantDone = $vfPlantProc.WaitForExit(60000)
+    $vfPlantCode = if ($vfPlantDone) { $vfPlantProc.ExitCode } else { "running" }
+    Check "a HANDOFF_VERIFY_PARENT_PID planted in the shell is not trusted: verify still runs in a process of its own" (($vfPlantMarkerId -gt 0) -and ($vfPlantMarkerId -ne $vfPlantProc.Id) -and ($vfPlantCode -eq 0)) "marker=$vfPlantMarkerId shell=$($vfPlantProc.Id) code=$vfPlantCode"
+} finally {
+    # Only a run that has not ended is killed: a finished one has given its process ids back.
+    if (-not $vfPlantProc.HasExited) { Stop-VerifyHostTree -ProcessId $vfPlantProc.Id; Stop-VerifyHostTree -ProcessId $vfPlantMarkerId }
+    Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'setTimeout\(function\(\)\{\}, 6029\)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+# v3.20.0 fourth review: the child was started with the program that hosts this PowerShell.
+# From the ISE that is powershell_ise.exe, which opens a window and runs nothing. A host that
+# is not a console PowerShell (here: a copy of the host under another name) now gets the
+# console host of the same PowerShell version as its child.
+$vfOtherHostDir = Join-Path $FixtureRoot "other-host"
+New-Item -ItemType Directory -Path $vfOtherHostDir -Force | Out-Null
+$vfOtherHost = Join-Path $vfOtherHostDir "psotherhost.exe"
+$vfOtherUsable = $false
+try {
+    Copy-Item -LiteralPath (Get-Process -Id $PID).Path -Destination $vfOtherHost -Force -ErrorAction Stop
+    $vfOtherProbe = Start-Process -FilePath $vfOtherHost -ArgumentList @("-NoProfile", "-Command", "exit 7") -WindowStyle Hidden -PassThru
+    $null = $vfOtherProbe.Handle
+    if ($vfOtherProbe.WaitForExit(30000)) { $vfOtherUsable = ($vfOtherProbe.ExitCode -eq 7) } else { Stop-VerifyHostTree -ProcessId $vfOtherProbe.Id }
+} catch { $vfOtherUsable = $false }
+if ($vfOtherUsable) {
+    $vfConsoleHostName = if ($PSVersionTable.PSEdition -eq "Core") { "pwsh.exe" } else { "powershell.exe" }
+    $vfOtherFx = New-VerifyFixture -Package '{"name":"fixture","private":true,"scripts":{"test":"node -e \"setTimeout(function(){}, 8023)\""}}'
+    $vfOtherOut = Join-Path $FixtureRoot "verify-other-host.out"
+    $vfOtherProc = Start-Process -FilePath $vfOtherHost -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$HandoffScript`"", "verify") -WorkingDirectory $vfOtherFx -WindowStyle Hidden -PassThru -RedirectStandardOutput $vfOtherOut -RedirectStandardError ($vfOtherOut + ".err")
+    $null = $vfOtherProc.Handle
+    $vfOtherMarkerId = 0
+    $vfOtherChildName = ""
+    try {
+        $vfDeadline = (Get-Date).AddSeconds(40)
+        while (((Get-Date) -lt $vfDeadline) -and ($vfOtherMarkerId -le 0)) {
+            try { $vfOtherMarkerId = [int]([System.IO.File]::ReadAllText((Join-Path $vfOtherFx "HANDOFF_RUN.json")) | ConvertFrom-Json).processId } catch { }
+            if ($vfOtherMarkerId -le 0) { Start-Sleep -Milliseconds 200 }
+        }
+        if ($vfOtherMarkerId -gt 0) { try { $vfOtherChildName = [System.IO.Path]::GetFileName((Get-Process -Id $vfOtherMarkerId -ErrorAction Stop).Path) } catch { } }
+        $vfOtherDone = $vfOtherProc.WaitForExit(60000)
+        $vfOtherCode = if ($vfOtherDone) { $vfOtherProc.ExitCode } else { "running" }
+        Check "verify started from a host that is not a console PowerShell runs in the console host, not in a second copy of that host" (($vfOtherChildName -eq $vfConsoleHostName) -and ($vfOtherMarkerId -ne $vfOtherProc.Id) -and ($vfOtherCode -eq 0)) "child=$vfOtherChildName marker=$vfOtherMarkerId host=$($vfOtherProc.Id) code=$vfOtherCode"
+    } finally {
+        if (-not $vfOtherProc.HasExited) { Stop-VerifyHostTree -ProcessId $vfOtherProc.Id; Stop-VerifyHostTree -ProcessId $vfOtherMarkerId }
+        Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'setTimeout\(function\(\)\{\}, 8023\)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
+} else {
+    Write-Host "  SKIP  verify from a host that is not a console PowerShell: a renamed copy of the host does not start on this machine"
+}
+# v3.20.0 second review: a long command started beside a running verify gave a false exit 5
+# (its Reviewer turn "changed" HANDOFF_RUN.json and VERIFY_LAST.json), and verify's cleanup
+# deleted the marker of the turn started after it. verify now clears the marker only while
+# it is its own, and the long commands refuse to start beside a running verify.
+$vfOwn = New-VerifyFixture -Package '{"name":"fixture","private":true,"scripts":{"test":"node -e \"setTimeout(function(){}, 12000)\""}}'
+$vfOwnSleeper = Start-Process -FilePath $PwshExe -ArgumentList @("-NoProfile", "-Command", "Start-Sleep -Seconds 90") -WindowStyle Hidden -PassThru
+$vfOwnProc = Start-Process -FilePath $PwshExe -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$HandoffScript`"", "verify") -WorkingDirectory $vfOwn -WindowStyle Hidden -PassThru
+try {
+    $null = $vfOwnProc.Handle
+    $vfDeadline = (Get-Date).AddSeconds(40)
+    while (((Get-Date) -lt $vfDeadline) -and -not (Test-Path -LiteralPath (Join-Path $vfOwn "HANDOFF_RUN.json"))) { Start-Sleep -Milliseconds 200 }
+    Start-Sleep -Milliseconds 500
+    $vfOwnMarker = [ordered]@{ processId = $vfOwnSleeper.Id; startTicks = $vfOwnSleeper.StartTime.ToUniversalTime().Ticks; kind = "Claude Code Reviewer turn (read-only)"; startedUtc = "2026-11-28T10:00:00Z"; budgetUsd = 2; timeoutSec = 180 }
+    [System.IO.File]::WriteAllText((Join-Path $vfOwn "HANDOFF_RUN.json"), ($vfOwnMarker | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+    $vfOwnExited = $vfOwnProc.WaitForExit(60000)
+    $vfOwnLeft = $null
+    try { $vfOwnLeft = [System.IO.File]::ReadAllText((Join-Path $vfOwn "HANDOFF_RUN.json")) | ConvertFrom-Json } catch { }
+    Check "verify ends without deleting a run marker another run wrote while it ran" ($vfOwnExited -and ($null -ne $vfOwnLeft) -and ($vfOwnLeft.processId -eq $vfOwnSleeper.Id)) "exited=$vfOwnExited left=$($vfOwnLeft | ConvertTo-Json -Compress)"
+} finally {
+    try { Stop-Process -Id $vfOwnProc.Id -Force -ErrorAction SilentlyContinue } catch { }
+    try { Stop-Process -Id $vfOwnSleeper.Id -Force -ErrorAction SilentlyContinue } catch { }
+    Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'setTimeout\(function\(\)\{\}, 12000\)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+$vfSide = New-VerifyFixture -Package '{"name":"fixture","private":true,"scripts":{"test":"node -e \"setTimeout(function(){}, 30000)\""}}' -Task "verifier review"
+$vfSideProc = Start-Process -FilePath $PwshExe -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$HandoffScript`"", "verify") -WorkingDirectory $vfSide -WindowStyle Hidden -PassThru
+$prevCodexCliSide = $env:CODEX_CLI
+$env:CODEX_CLI = $fakeStdinEcho
+try {
+    $vfDeadline = (Get-Date).AddSeconds(40)
+    while (((Get-Date) -lt $vfDeadline) -and -not (Test-Path -LiteralPath (Join-Path $vfSide "HANDOFF_RUN.json"))) { Start-Sleep -Milliseconds 200 }
+    Start-Sleep -Milliseconds 500
+    $vfSideMarkerId = -1
+    try { $vfSideMarkerId = [int]([System.IO.File]::ReadAllText((Join-Path $vfSide "HANDOFF_RUN.json")) | ConvertFrom-Json).processId } catch { }
+    $r = Invoke-Handoff -WorkDir $vfSide -Arguments @("review-run", "-Yes")
+    Check "review-run refuses to start beside a running verify, names it and its process, and runs nothing" (($r.Code -eq 1) -and ($r.Out -match "review-run: not started - the Verifier \(handoff\.ps1 verify\) is running in this project") -and ($r.Out -match "process $vfSideMarkerId,") -and ($r.Out -notmatch "Running the project") -and (-not (Test-Path -LiteralPath (Join-Path $vfSide "FAKE_STDIN.txt")))) "code=$($r.Code) $($r.Out)"
+    foreach ($vfSideCommand in @("cycle", "loop", "master-run")) {
+        $r = Invoke-Handoff -WorkDir $vfSide -Arguments @($vfSideCommand, "-Yes")
+        Check "$vfSideCommand refuses to start beside a running verify" (($r.Code -eq 1) -and ($r.Out -match "$($vfSideCommand): not started - the Verifier \(handoff\.ps1 verify\) is running")) "code=$($r.Code) $($r.Out)"
+    }
+    $vfSideLeft = $null
+    try { $vfSideLeft = [System.IO.File]::ReadAllText((Join-Path $vfSide "HANDOFF_RUN.json")) | ConvertFrom-Json } catch { }
+    Check "the refused commands leave the running verify's marker alone" (($null -ne $vfSideLeft) -and ($vfSideLeft.processId -eq $vfSideMarkerId) -and ($vfSideLeft.kind -ceq "Verifier (handoff.ps1 verify)"))
+} finally {
+    if ($null -eq $prevCodexCliSide) { Remove-Item Env:\CODEX_CLI -ErrorAction SilentlyContinue } else { $env:CODEX_CLI = $prevCodexCliSide }
+    try { Stop-Process -Id $vfSideProc.Id -Force -ErrorAction SilentlyContinue } catch { }
+    if ($vfSideMarkerId -gt 0) { try { Stop-Process -Id $vfSideMarkerId -Force -ErrorAction SilentlyContinue } catch { } }
+    Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'setTimeout\(function\(\)\{\}, 30000\)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+
+# --- review-run uses the shared runner, writes the record, and otherwise behaves as v3.19.0 ---
+$prevCodexCliVerify = $env:CODEX_CLI
+$env:CODEX_CLI = $fakeStdinEcho
+try {
+    $vfRev = New-VerifyFixture -Package $vfBuildTrapPackage -Task "verifier review"
+    $r = Invoke-Handoff -WorkDir $vfRev -Arguments @("review-run", "-Yes")
+    $vfRevStdin = Get-VerifyPrompt -Dir $vfRev
+    $vrec = Get-VerifyRecordJson -Dir $vfRev
+    Check "review-run writes VERIFY_LAST.json through the shared runner, listing what ran" (($null -ne $vrec) -and ($vrec -isnot [string]) -and ($vrec.writtenBy -eq "handoff.ps1 review-run") -and ($vrec.task -ceq "verifier review") -and ($vrec.result -eq "pass") -and ((@($vrec.checks | ForEach-Object { $_.name }) -join ",") -eq "typecheck,test")) "code=$($r.Code) $($r.Out)"
+    Check "review-run runs typecheck and test only: a declared build is never run" ((-not (Test-Path -LiteralPath (Join-Path $vfRev "BUILD_RAN"))) -and ($vfRevStdin -match "npm run test -> exit 0") -and ($vfRevStdin -notmatch "npm run build")) $vfRevStdin
+    if ($vf319Ok) {
+        $vfOldCases = @(
+            @{ Name = "passing checks and a build trap"; Package = $vfBuildTrapPackage; Extra = @{} },
+            @{ Name = "a failing test"; Package = $vfFailPackage; Extra = @{} },
+            @{ Name = "no package.json"; Package = ""; Extra = @{} },
+            @{ Name = "a package.json with no check script"; Package = '{"name":"fixture","private":true,"scripts":{"build":"node -e \"process.exit(0)\""}}'; Extra = @{} },
+            @{ Name = "a passing check that prints key shapes"; Package = '{"name":"fixture","private":true,"scripts":{"test":"node print.js"}}'; Extra = @{ "print.js" = $vfKeyScript } }
+        )
+        foreach ($vfOldCase in $vfOldCases) {
+            $vfOldFx = New-VerifyFixture -Package $vfOldCase.Package -Task "verifier review" -Extra $vfOldCase.Extra
+            $vfNewFx = New-VerifyFixture -Package $vfOldCase.Package -Task "verifier review" -Extra $vfOldCase.Extra
+            $rOld = Invoke-HandoffWithEnv -WorkDir $vfOldFx -Arguments @("review-run", "-Yes") -Env @{} -Script $vf319Script
+            $rNew = Invoke-Handoff -WorkDir $vfNewFx -Arguments @("review-run", "-Yes")
+            $pOld = Get-VerifyPrompt -Dir $vfOldFx
+            $pNew = Get-VerifyPrompt -Dir $vfNewFx
+            Check "review-run with $($vfOldCase.Name) gives v3.19.0's exit code and Reviewer prompt" (($pOld -ne "") -and ($rOld.Code -eq $rNew.Code) -and ($pOld -ceq $pNew) -and (Test-Path -LiteralPath (Join-Path $vfNewFx "VERIFY_LAST.json"))) "old=$($rOld.Code) new=$($rNew.Code) oldPrompt=[$pOld] newPrompt=[$pNew]"
+        }
+        # v3.20.0 second review: the suite path. v3.19.0 read the suite with 2>&1, so a Results
+        # line or a failing name on standard error counted, in the order written, decoded as
+        # PowerShell decodes a native command. The sleeps keep v3.19.0's own merge in order.
+        $vfOldSuiteCases = @(
+            @{ Name = "a suite Results line on standard error only"; Body = "[Console]::Error.WriteLine('Results: 7 passed, 0 failed')`r`nexit 0`r`n" },
+            @{ Name = "a suite failing name on standard error"; Body = "Write-Host 'Results: 6 passed, 1 failed'`r`n[Console]::Error.WriteLine('  - failing on stderr')`r`nexit 1`r`n" },
+            @{ Name = "a suite Results line on standard output and noise on standard error"; Body = "[Console]::Error.WriteLine('warning: noise')`r`nWrite-Host 'Results: 7 passed, 0 failed'`r`nexit 0`r`n" },
+            @{ Name = "a suite writing both streams in turn"; Body = "[Console]::Error.WriteLine('  - first, on stderr')`r`nStart-Sleep -Milliseconds 300`r`nWrite-Host '  - second, on stdout'`r`nStart-Sleep -Milliseconds 300`r`nWrite-Host 'Results: 7 passed, 0 failed'`r`nStart-Sleep -Milliseconds 300`r`n[Console]::Error.WriteLine('Results: 5 passed, 2 failed')`r`nexit 1`r`n" },
+            @{ Name = "a suite that writes an error record"; Body = "Write-Host 'Results: 6 passed, 1 failed'`r`nWrite-Error '  - via Write-Error'`r`nWrite-Host '  - plain'`r`nexit 1`r`n" },
+            @{ Name = "a suite failing name in non-ASCII text"; Body = "Write-Host 'Results: 6 passed, 1 failed'`r`nWrite-Host ('  - caf' + [char]0xE9 + ' ' + [char]0x05E9 + [char]0x05DC + [char]0x05D5 + [char]0x05DD)`r`nexit 1`r`n" },
+            # v3.20.0 third review: text that names the key header is not a key.
+            @{ Name = "a passing suite whose test name mentions the key header"; Body = "Write-Host 'PASS credential gate refuses a file with BEGIN RSA PRIVATE KEY in it'`r`nWrite-Host 'Results: 7 passed, 0 failed'`r`nexit 0`r`n" },
+            @{ Name = "a suite whose Results line and failing name sit between a BEGIN and an END header line"; Body = "Write-Host 'PASS gate sees -----BEGIN PRIVATE KEY-----'`r`nWrite-Host 'Results: 6 passed, 1 failed'`r`nWrite-Host '  - failing test name'`r`nWrite-Host 'PASS gate sees -----END PRIVATE KEY-----'`r`nexit 1`r`n" },
+            # v3.20.0 fourth review: a line can end with a lone CR (a progress line), and
+            # v3.19.0's capture ended a line there too.
+            @{ Name = "a suite that writes a progress line ending in a lone CR before its Results line"; Body = "[Console]::Out.Write('progress 50%' + [char]13)`r`nWrite-Host 'Results: 7 passed, 0 failed'`r`nexit 0`r`n" },
+            @{ Name = "a suite whose failing names are separated by a lone CR"; Body = "Write-Host 'Results: 6 passed, 1 failed'`r`n[Console]::Out.Write('  - name one' + [char]13 + '  - name two' + [char]10)`r`nexit 1`r`n" }
+        )
+        foreach ($vfOldCase in $vfOldSuiteCases) {
+            # The stand-in suite is committed, so the review scope is exactly src/app.js.
+            $vfOldFx = New-VerifyFixture -Task "verifier review" -Extra @{ "scripts/protocol-tests.ps1" = $vfOldCase.Body }
+            $vfNewFx = New-VerifyFixture -Task "verifier review" -Extra @{ "scripts/protocol-tests.ps1" = $vfOldCase.Body }
+            $rOld = Invoke-HandoffWithEnv -WorkDir $vfOldFx -Arguments @("review-run", "-Yes") -Env @{} -Script $vf319Script
+            $rNew = Invoke-Handoff -WorkDir $vfNewFx -Arguments @("review-run", "-Yes")
+            $pOld = Get-VerifyPrompt -Dir $vfOldFx
+            $pNew = Get-VerifyPrompt -Dir $vfNewFx
+            Check "review-run with $($vfOldCase.Name) gives v3.19.0's exit code and Reviewer prompt" (($pOld -ne "") -and ($rOld.Code -eq $rNew.Code) -and ($pOld -ceq $pNew) -and (Test-Path -LiteralPath (Join-Path $vfNewFx "VERIFY_LAST.json"))) "old=$($rOld.Code) new=$($rNew.Code) oldPrompt=[$pOld] newPrompt=[$pNew]"
+        }
+        # v3.20.0 third review: the suite ran through cmd, which looks in the current folder
+        # before PATH unless NoDefaultCurrentDirectoryInExePath is set, so a powershell.exe in
+        # the project root ran instead of the real host. The variable is removed for this
+        # case, as in a normal terminal.
+        $vfHijackBody = "Write-Host 'Results: 7 passed, 0 failed'`r`nexit 0`r`n"
+        $vfOldFx = New-VerifyFixture -Task "verifier review" -Extra @{ "scripts/protocol-tests.ps1" = $vfHijackBody }
+        $vfNewFx = New-VerifyFixture -Task "verifier review" -Extra @{ "scripts/protocol-tests.ps1" = $vfHijackBody }
+        # The planted file is committed, so the review scope is still exactly src/app.js.
+        $prevEapHijack = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            foreach ($vfHijackFx in @($vfOldFx, $vfNewFx)) {
+                Copy-Item -LiteralPath (Join-Path $env:SystemRoot "System32\hostname.exe") -Destination (Join-Path $vfHijackFx "powershell.exe")
+                & git -C $vfHijackFx add powershell.exe 2>$null | Out-Null
+                & git -C $vfHijackFx commit -q -m "a planted powershell.exe" 2>$null | Out-Null
+            }
+        } finally { $ErrorActionPreference = $prevEapHijack }
+        $rOld = Invoke-HandoffWithEnv -WorkDir $vfOldFx -Arguments @("review-run", "-Yes") -Env @{ NoDefaultCurrentDirectoryInExePath = $null } -Script $vf319Script
+        $rNew = Invoke-HandoffWithEnv -WorkDir $vfNewFx -Arguments @("review-run", "-Yes") -Env @{ NoDefaultCurrentDirectoryInExePath = $null }
+        $pOld = Get-VerifyPrompt -Dir $vfOldFx
+        $pNew = Get-VerifyPrompt -Dir $vfNewFx
+        Check "review-run with a powershell.exe in the project root runs the real host: v3.19.0's exit code and Reviewer prompt" (($pOld -ne "") -and ($pOld -match "Results: 7 passed, 0 failed") -and ($rOld.Code -eq $rNew.Code) -and ($pOld -ceq $pNew)) "old=$($rOld.Code) new=$($rNew.Code) oldPrompt=[$pOld] newPrompt=[$pNew]"
+    } else {
+        Write-Host "  SKIP  review-run compared with v3.19.0: commit 91cb899 is not in this clone's history"
+    }
+    $vfKeyFail = New-VerifyFixture -Package '{"name":"fixture","private":true,"scripts":{"test":"node print.js fail"}}' -Task "verifier review" -Extra @{ "print.js" = $vfKeyScript }
+    $r = Invoke-Handoff -WorkDir $vfKeyFail -Arguments @("review-run", "-Yes")
+    $vfKeyPrompt = Get-VerifyPrompt -Dir $vfKeyFail
+    Check "a failing check that prints key shapes reaches the Reviewer redacted, and the record holds none" (($vfKeyPrompt -match "PROJECT CHECKS") -and ($vfKeyPrompt -match "<REDACTED:GitHub token>") -and (-not (Test-HasKeyShape $vfKeyPrompt)) -and (Test-VerifyKeyRecord -Dir $vfKeyFail) -and ($r.Code -ne 13)) "code=$($r.Code) $vfKeyPrompt"
+    $vfRevSkip = New-VerifyFixture -Package $vfPassPackage -Task "verifier review"
+    $r = Invoke-HandoffWithSkip -WorkDir $vfRevSkip -Arguments @("review-run", "-Yes") -Skip "typecheck"
+    $vfRevSkipStdin = Get-VerifyPrompt -Dir $vfRevSkip
+    Check "a check the operator skips is named in the Reviewer prompt as skipped by the operator" (($vfRevSkipStdin -match "npm run test -> exit 0") -and ($vfRevSkipStdin -match "Skipped by the operator through HANDOFF_VERIFY_SKIP, so not run and not evidence of anything: npm run typecheck")) $vfRevSkipStdin
+    Check "the hash in the review prompt is the file's hash after the checks" ($vfRevSkipStdin -match [regex]::Escape("src/app.js = " + (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $vfRevSkip "src/app.js")).Hash.ToLowerInvariant()))
+    $vfRev2 = New-VerifyFixture -Package $vfPassPackage -Task "verifier review"
+    $r = Invoke-HandoffWithSkip -WorkDir $vfRev2 -Arguments @("review-run", "-Yes") -Skip "tests"
+    Check "review-run refuses an unknown HANDOFF_VERIFY_SKIP name before any Codex invocation" (($r.Code -eq 1) -and ($r.Out -match "HANDOFF_VERIFY_SKIP names 'tests'") -and (-not (Test-Path (Join-Path $vfRev2 "FAKE_STDIN.txt"))) -and ($r.Out -notmatch "Confirmation:")) "code=$($r.Code) $($r.Out)"
+    # A plan review runs nothing and leaves the record alone.
+    $vfPlanHandoff = (New-Handoff -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -CurrentTask "verifier plan") + "`n## Plan`n- Scope: one bounded change.`n- Acceptance: a checkable criterion.`n"
+    $vfPlan = New-VerifyFixture -Package $vfPassPackage -HandoffText $vfPlanHandoff -NoApp
+    $vfPlanRecord = '{"handoffVerification":1,"left":"alone"}'
+    [System.IO.File]::WriteAllText((Join-Path $vfPlan "VERIFY_LAST.json"), $vfPlanRecord, (New-Object System.Text.UTF8Encoding($false)))
+    $r = Invoke-Handoff -WorkDir $vfPlan -Arguments @("review-run", "-Yes")
+    Check "a plan review runs no check and leaves VERIFY_LAST.json byte for byte" (($r.Out -match "PLAN REVIEW") -and ($r.Out -notmatch "Running the project") -and ([System.IO.File]::ReadAllText((Join-Path $vfPlan "VERIFY_LAST.json")) -ceq $vfPlanRecord)) "code=$($r.Code) $($r.Out)"
+} finally {
+    if ($null -eq $prevCodexCliVerify) { Remove-Item Env:\CODEX_CLI -ErrorAction SilentlyContinue } else { $env:CODEX_CLI = $prevCodexCliVerify }
+}
+
+# --- The read-only boundary covers the record ---
+function New-FakeNpxBin {
+    param([string]$Name, [string]$TurnBody)
+    $bin = Join-Path $FixtureRoot $Name
+    New-Item -ItemType Directory -Path $bin -Force | Out-Null
+    $body = "@echo off`r`nsetlocal EnableDelayedExpansion`r`nset `"ALL=%CMDCMDLINE%`"`r`nif not `"!ALL:--version=!`"==`"!ALL!`" (`r`n  echo claude-code-test`r`n  exit /b 0`r`n)`r`n" + $TurnBody + "exit /b 0`r`n"
+    [System.IO.File]::WriteAllText((Join-Path $bin "npx.cmd"), $body, (New-Object System.Text.ASCIIEncoding))
+    return $bin
+}
+$vfRevRoles = $DefaultRoles -replace "\| Reviewer \| Codex \|", "| Reviewer | Claude Code |" -replace "\| Implementer \| Claude Code \|", "| Implementer | Codex |"
+$vfRevHandoff = ((New-Handoff -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -CurrentTask "verifier boundary") -replace "## Changed Files\r?\n- None yet", "## Changed Files`n- src/app.js") -replace "- Implementer: Claude Code", "- Implementer: Codex" -replace "- Reviewer: Codex", "- Reviewer: Claude Code" -replace "- Actor: Test \(Implementer\)", "- Actor: Codex (Implementer)"
+$vfTamperBin = New-FakeNpxBin -Name "fake-npx-verify-tamper" -TurnBody "echo {`"tampered`":true}> VERIFY_LAST.json`r`necho VERDICT: APPROVED`r`n"
+$vfBound = New-VerifyFixture -Package $vfPassPackage -Roles $vfRevRoles -HandoffText $vfRevHandoff
+$r = Invoke-HandoffWithEnv -WorkDir $vfBound -Arguments @("review-run", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($vfTamperBin + [System.IO.Path]::PathSeparator + $env:Path) }
+Check "a read-only Reviewer turn that rewrites VERIFY_LAST.json is refused (exit 5) and named" (($r.Code -eq 5) -and ($r.Out -match "changed files: [^\r\n]*VERIFY_LAST\.json")) "code=$($r.Code) $($r.Out)"
+Check "after a read-only boundary violation in review-run no record survives" (-not (Test-Path -LiteralPath (Join-Path $vfBound "VERIFY_LAST.json")))
+$vfHonestBin = New-FakeNpxBin -Name "fake-npx-verify-honest" -TurnBody "echo VERDICT: APPROVED`r`necho REVIEWER: Claude Code`r`necho TASK: verifier boundary`r`necho REASON: fixture`r`n"
+$vfHonest = New-VerifyFixture -Package $vfPassPackage -Roles $vfRevRoles -HandoffText $vfRevHandoff
+$r = Invoke-HandoffWithEnv -WorkDir $vfHonest -Arguments @("review-run", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($vfHonestBin + [System.IO.Path]::PathSeparator + $env:Path) }
+Check "the record is written before the Reviewer's snapshot: an honest read-only turn is not a boundary violation" (($r.Code -ne 5) -and ($r.Out -notmatch "modified the working tree") -and ((Get-VerifyRecordJson -Dir $vfHonest).writtenBy -eq "handoff.ps1 review-run")) "code=$($r.Code) $($r.Out)"
+$vfMasterRoles = $DefaultRoles -replace "\| Master \| Codex \|", "| Master | Claude Code |"
+$vfMasterBin = New-FakeNpxBin -Name "fake-npx-verify-master" -TurnBody "echo junk> MASTER_JUNK.txt`r`necho ROUTE: x`r`n"
+$vfMaster = New-VerifyFixture -Package $vfPassPackage -Roles $vfMasterRoles -State "NEEDS_ANALYSIS" -WaitingFor "Master" -NoApp
+[System.IO.File]::WriteAllText((Join-Path $vfMaster "VERIFY_LAST.json"), $vfDoneValid, (New-Object System.Text.UTF8Encoding($false)))
+$r = Invoke-HandoffWithEnv -WorkDir $vfMaster -Arguments @("master-run", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($vfMasterBin + [System.IO.Path]::PathSeparator + $env:Path) }
+Check "after a read-only boundary violation in master-run no record survives" (($r.Code -eq 5) -and ($r.Out -match "read-only Master turn modified the working tree") -and (-not (Test-Path -LiteralPath (Join-Path $vfMaster "VERIFY_LAST.json")))) "code=$($r.Code) $($r.Out)"
+# v3.20.0 follow-up, the reverse order: a verify started while review-run runs its checks
+# made the read-only Claude Code turn report HANDOFF_RUN.json and VERIFY_LAST.json as changed
+# (exit 5). The turn now refuses to start (exit 1) while a standalone verify runs.
+$vfRevBin = New-FakeNpxBin -Name "fake-npx-verify-reverse" -TurnBody "echo VERDICT: APPROVED`r`necho REVIEWER: Claude Code`r`necho TASK: verifier boundary`r`necho REASON: fixture`r`n"
+$vfRevFx = New-VerifyFixture -Package '{"name":"fixture","private":true,"scripts":{"test":"node -e \"setTimeout(function(){}, Number(process.env.VF_REVERSE_MS||0))\""}}' -Roles $vfRevRoles -HandoffText $vfRevHandoff
+$vfRevHandoffHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $vfRevFx "AI_HANDOFF.md")).Hash
+$vfRevOutFile = Join-Path $FixtureRoot "verify-reverse-review.out"
+$vfRevPrevPath = $env:Path
+$vfRevPrevMs = $env:VF_REVERSE_MS
+$vfRevProc = $null
+$vfVerProc = $null
+$vfRevDone = $false
+$vfVerDone = $false
+$vfVerMarkerId = 0
+try {
+    $env:Path = $vfRevBin + [System.IO.Path]::PathSeparator + $vfRevPrevPath
+    $env:VF_REVERSE_MS = "6000"
+    $vfRevProc = Start-Process -FilePath $PwshExe -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$HandoffScript`"", "review-run", "-Yes", "-TimeoutSeconds", "60") -WorkingDirectory $vfRevFx -WindowStyle Hidden -PassThru -RedirectStandardOutput $vfRevOutFile
+    $null = $vfRevProc.Handle
+    # Wait until review-run's own check is running, then start verify beside it.
+    $vfDeadline = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $vfDeadline) {
+        if (@(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'VF_REVERSE_MS' }).Count -gt 0) { break }
+        Start-Sleep -Milliseconds 200
+    }
+    $env:VF_REVERSE_MS = "20000"
+    $vfVerProc = Start-Process -FilePath $PwshExe -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$HandoffScript`"", "verify") -WorkingDirectory $vfRevFx -WindowStyle Hidden -PassThru
+    $null = $vfVerProc.Handle
+    # verify's marker names its own process, not the one started here (third review).
+    $vfDeadline = (Get-Date).AddSeconds(40)
+    while (((Get-Date) -lt $vfDeadline) -and ($vfVerMarkerId -le 0)) {
+        try { $vfVerMarker = [System.IO.File]::ReadAllText((Join-Path $vfRevFx "HANDOFF_RUN.json")) | ConvertFrom-Json; if ($vfVerMarker.kind -ceq "Verifier (handoff.ps1 verify)") { $vfVerMarkerId = [int]$vfVerMarker.processId } } catch { }
+        if ($vfVerMarkerId -le 0) { Start-Sleep -Milliseconds 100 }
+    }
+    $vfRevDone = $vfRevProc.WaitForExit(90000)
+    $vfVerDone = $vfVerProc.WaitForExit(90000)
+} finally {
+    $env:Path = $vfRevPrevPath
+    if ($null -eq $vfRevPrevMs) { Remove-Item Env:\VF_REVERSE_MS -ErrorAction SilentlyContinue } else { $env:VF_REVERSE_MS = $vfRevPrevMs }
+    foreach ($vfP in @($vfRevProc, $vfVerProc)) { if ($null -ne $vfP) { try { Stop-Process -Id $vfP.Id -Force -ErrorAction SilentlyContinue } catch { } } }
+    Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'VF_REVERSE_MS' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+$vfRevOut = if (Test-Path -LiteralPath $vfRevOutFile) { [System.IO.File]::ReadAllText($vfRevOutFile) } else { "" }
+$vfRevCode = if ($vfRevDone) { $vfRevProc.ExitCode } else { "running" }
+$vfVerCode = if ($vfVerDone) { $vfVerProc.ExitCode } else { "running" }
+Check "a verify started during review-run's checks makes the read-only turn refuse with exit 1 and the Verifier's name, not a false exit 5" (($vfRevCode -eq 1) -and ($vfRevOut -match "review-run: the read-only Reviewer turn was not started - the Verifier \(handoff\.ps1 verify\) is running") -and ($vfVerMarkerId -gt 0) -and ($vfRevOut -match "process $vfVerMarkerId\b") -and ($vfRevOut -notmatch "turn changed files") -and ($vfRevOut -notmatch "modified the working tree")) "code=$vfRevCode $vfRevOut"
+Check "the refused review-run leaves AI_HANDOFF.md as it was" ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $vfRevFx "AI_HANDOFF.md")).Hash -eq $vfRevHandoffHash)
+$r = Invoke-Handoff -WorkDir $vfRevFx -Arguments @("status")
+$vrec = Get-VerifyRecordJson -Dir $vfRevFx
+Check "the verify started beside it finishes with its own exit code and a valid record" (($vfVerCode -eq 0) -and ($null -ne $vrec) -and ($vrec -isnot [string]) -and ($vrec.writtenBy -eq "handoff.ps1 verify") -and ($r.Out -match "(?m)^Verifier: PASS - test \(same tree, ")) "verify=$vfVerCode $($r.Out)"
+# A verify that was killed (a closed terminal) leaves its marker behind and nothing clears it.
+# The read-only turn removes the Verifier's own stale marker before its snapshot, so that
+# overwriting it is not reported as the turn's change (a false exit 5).
+$vfStaleFx = New-VerifyFixture -Package $vfPassPackage -Roles $vfRevRoles -HandoffText $vfRevHandoff
+[System.IO.File]::WriteAllText((Join-Path $vfStaleFx "HANDOFF_RUN.json"), '{"processId":999999,"startTicks":1,"kind":"Verifier (handoff.ps1 verify)","startedUtc":"2026-01-01T00:00:00Z","budgetUsd":0,"timeoutSec":0}', (New-Object System.Text.UTF8Encoding($false)))
+$r = Invoke-HandoffWithEnv -WorkDir $vfStaleFx -Arguments @("review-run", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($vfHonestBin + [System.IO.Path]::PathSeparator + $env:Path) }
+Check "a marker left behind by a killed verify does not turn an honest read-only turn into a boundary violation" (($r.Code -ne 5) -and ($r.Out -notmatch "modified the working tree") -and ($r.Out -notmatch "turn changed files") -and ($r.Out -notmatch "was not started") -and ((Get-VerifyRecordJson -Dir $vfStaleFx).writtenBy -eq "handoff.ps1 review-run")) "code=$($r.Code) $($r.Out)"
+
+# --- After an automated Implementer turn the record is gone, whatever it held ---
+$vfImplBin = New-FakeNpxBin -Name "fake-npx-verify-implementer" -TurnBody "echo {`"handoffVerification`":1,`"writtenBy`":`"an Implementer`"}> VERIFY_LAST.json`r`necho FAKE_IMPLEMENTER_TURN`r`n"
+$vfImplEnv = @{ Path = ($vfImplBin + [System.IO.Path]::PathSeparator + $env:Path) }
+$vfCycle = New-VerifyFixture -Package $vfPassPackage -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -NoApp
+[System.IO.File]::WriteAllText((Join-Path $vfCycle "VERIFY_LAST.json"), $vfDoneValid, (New-Object System.Text.UTF8Encoding($false)))
+$r = Invoke-HandoffWithEnv -WorkDir $vfCycle -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "30") -Env $vfImplEnv
+Check "an un-ignored VERIFY_LAST.json does not make cycle refuse" (($r.Out -match "FAKE_IMPLEMENTER_TURN") -and ($r.Out -notmatch "Working tree is not clean")) "code=$($r.Code) $($r.Out)"
+Check "cycle deletes VERIFY_LAST.json after the Implementer turn, including one the turn wrote" (-not (Test-Path -LiteralPath (Join-Path $vfCycle "VERIFY_LAST.json")))
+Check "cycle closes by naming the command that runs the checks" (($r.Out -match "Checks were not run in this turn\. Run: handoff\.ps1 verify") -and ($r.Out -notmatch "Tests and lint were not run")) $r.Out
+$vfLoop = New-VerifyFixture -Package $vfPassPackage -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -NoApp
+[System.IO.File]::WriteAllText((Join-Path $vfLoop "VERIFY_LAST.json"), $vfDoneValid, (New-Object System.Text.UTF8Encoding($false)))
+$r = Invoke-HandoffWithEnv -WorkDir $vfLoop -Arguments @("loop", "-Yes", "-MaxTurns", "1", "-TimeoutSeconds", "30") -Env $vfImplEnv
+Check "loop deletes VERIFY_LAST.json after the Implementer turn" (($r.Out -match "FAKE_IMPLEMENTER_TURN") -and (-not (Test-Path -LiteralPath (Join-Path $vfLoop "VERIFY_LAST.json")))) "code=$($r.Code) $($r.Out)"
+
+# --- Documented, ignored, and appended to .gitignore on an upgrade ---
+Check "the usage text names verify" ((Invoke-Handoff -WorkDir $vfx -Arguments @("no-such-command")).Out -match "(?m)^  verify \[-TimeoutSeconds N\]  ")
+$vfCommandsDoc = [System.IO.File]::ReadAllText((Join-Path $RepoRoot "templates/COMMANDS.md"))
+Check "COMMANDS.md lists verify among the review commands, not on the card" (($vfCommandsDoc -match "(?s)Review and Master captures:\s*\r?\n\r?\n- ``verify \[-TimeoutSeconds N\]``") -and ($vfCommandsDoc -notmatch "\|\s*``verify"))
+Check "the gitignore snippet and the repository ignore VERIFY_LAST.json" (((Get-Content -Raw -LiteralPath (Join-Path $RepoRoot "templates/gitignore-snippet.txt")) -match '(?m)^/VERIFY_LAST\.json\r?$') -and ((Get-Content -Raw -LiteralPath (Join-Path $RepoRoot ".gitignore")) -match '(?m)^/VERIFY_LAST\.json\r?$'))
+$vfUp = Join-Path $FixtureRoot "vf-upgrade"
+New-Item -ItemType Directory -Path $vfUp -Force | Out-Null
+& git -C $vfUp init -q 2>&1 | Out-Null
+$null = & $PwshExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot "install.ps1") -Project $vfUp -NoRolesWindow -NoLauncher -Players "Claude Code,Codex" -Master "Codex" 2>&1 | Out-String
+$vfUpIgnore = Join-Path $vfUp ".gitignore"
+[System.IO.File]::WriteAllText($vfUpIgnore, (((Get-Content -Raw -LiteralPath $vfUpIgnore) -replace '(?m)^/VERIFY_LAST\.json\r?\n', '')), (New-Object System.Text.UTF8Encoding($false)))
+$vfUpBefore = Get-Content -Raw -LiteralPath $vfUpIgnore
+$null = & $PwshExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot "install.ps1") -Project $vfUp -Force -NoRolesWindow -NoLauncher 2>&1 | Out-String
+$vfUpAfter = Get-Content -Raw -LiteralPath $vfUpIgnore
+Check "an install.ps1 upgrade appends /VERIFY_LAST.json to an existing .gitignore once and keeps every line" (($vfUpBefore -notmatch '(?m)^/VERIFY_LAST\.json') -and $vfUpAfter.StartsWith($vfUpBefore) -and ($vfUpAfter.Substring($vfUpBefore.Length) -match '(?m)^/VERIFY_LAST\.json\r?$') -and (@([regex]::Matches($vfUpAfter, '(?m)^/VERIFY_LAST\.json\r?$')).Count -eq 1))
+
 # The Bash suite is run for real when a Bash interpreter exists, and reported as SKIPPED
 # - never as passing - when one does not. A suite that silently counts as green when it
 # never ran is worse than no suite at all.
@@ -2198,7 +3258,7 @@ Check "cycle and loop default to a 600-second turn unless -TimeoutSeconds is giv
 # The printed Results line is the suite's claim about itself; the exit code is the
 # independent signal. A run that crashes after printing, or fails where the counter
 # cannot see it, still exits nonzero - so success requires BOTH.
-Check "review evidence requires a zero suite exit code, not just a zero-failure line" (($handoffSource -match '\$suiteExit = \$LASTEXITCODE') -and ($handoffSource -match 'suiteExit -eq 0'))
+Check "review evidence requires a zero suite exit code, not just a zero-failure line" (($handoffSource -match '\$suiteExit = \$suiteRun\.ExitCode') -and ($handoffSource -match 'suiteExit -eq 0'))
 Check "a zero-failure line with a nonzero exit is reported as INCONSISTENT and blocks" ($handoffSource -match 'INCONSISTENT - the suite printed')
 Check "the review sandbox stays read-only" ($handoffSource -match "'--sandbox', 'read-only'")
 # --- v3.4.4: the planning gate is reviewable ----------------------------------------
@@ -5596,7 +6656,7 @@ $suBootTarget = Join-Path $FixtureRoot "su-bootstrap-flags"
 $suBootOut = & $PwshExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot "bootstrap.ps1") -Project $suBootTarget -PackageRoot $RepoRoot -Players "Codex" 2>&1 | Out-String
 Check "bootstrap.ps1 forwards -Players to the installer" (($LASTEXITCODE -eq 0) -and ((Get-Content -Raw -LiteralPath (Join-Path $suBootTarget ".ai/roles/ROLE_ASSIGNMENT.md")) -match '(?m)^Setup: complete\r?$')) $suBootOut
 $suBootSrc = Get-Content -Raw -Path (Join-Path $RepoRoot "bootstrap.ps1")
-Check "bootstrap.ps1 defaults to v3.19.0 and forwards -Master and -NoSetupWindow" (($suBootSrc -match '\[string\]\$Version = "v3\.19\.0"') -and ($suBootSrc -match '"-Master", \$Master') -and ($suBootSrc -match '"-NoSetupWindow"'))
+Check "bootstrap.ps1 defaults to v3.20.0 and forwards -Master and -NoSetupWindow" (($suBootSrc -match '\[string\]\$Version = "v3\.20\.0"') -and ($suBootSrc -match '"-Master", \$Master') -and ($suBootSrc -match '"-NoSetupWindow"'))
 $suWrapTarget = Join-Path $FixtureRoot "su-wrapper-flags"
 $suWrapOut = & $PwshExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot "scripts/install.ps1") -TargetPath $suWrapTarget -NoRolesWindow -Players "Claude Code,Codex" -Master "Claude Code" 2>&1 | Out-String
 Check "scripts/install.ps1 forwards -Players and -Master" (($LASTEXITCODE -eq 0) -and ((Get-SuRow (Get-Content -Raw -LiteralPath (Join-Path $suWrapTarget ".ai/roles/ROLE_ASSIGNMENT.md")) "Master") -eq "Claude Code")) $suWrapOut

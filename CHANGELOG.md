@@ -1,3 +1,323 @@
+## 3.20.0 - Proof by Exit Code
+
+- **The checks ran, and then the result was gone.** `review-run` ran the project's checks
+  only to paste a text summary into the Reviewer's prompt. Nothing was stored, and no other
+  command could run the checks or read what they had shown.
+- **`handoff.ps1 verify` is the Verifier.** It runs the project's checks outside any
+  sandbox. A `package.json` check passes on its exit code alone; the protocol suite passes on
+  v3.19.0's rule, exit code 0 and a `Results` line that reports 0 failed. `verify` exits 0
+  when every check passed; 1 when one failed or
+  timed out, or the command was refused (a `-TimeoutSeconds` below 1, an unknown name in
+  `HANDOFF_VERIFY_SKIP`, a turn already running); 3 when there is no check to run or no
+  runner (no `package.json` checks, a `package.json` that does not parse, no `npm`, every
+  check skipped); 5 when the checks ran but the record could not be written. The setup gate
+  (14) and the role checkpoint (12) apply to it as to other work commands.
+- **One runner, two callers, and `review-run` is unchanged.** `verify` and the code-review
+  path of `review-run` share `Invoke-Verifier`. Discovery: when `scripts/protocol-tests.ps1`
+  exists, the protocol suite is the single check (a `Results` line with 0 failed, and exit
+  code 0; standard output and standard error are read as one stream in the order written,
+  decoded as PowerShell decodes a command's output, which is how v3.19.0's `2>&1` read
+  them, and the `Results` line and the failing names are found in that raw text, as
+  v3.19.0 found them; the suite runs through `cmd.exe` named by its full path under
+  `%SystemRoot%`, with the PowerShell host named by its full path from a `PATH` lookup that
+  never uses the current folder, so a `powershell.exe` in the project folder is never run);
+  otherwise `package.json` scripts, each only if declared and
+  not the npm `no test specified` placeholder. `verify` runs `typecheck`, `test` and
+  `build`; `review-run` runs `typecheck` and `test`, as before, because a build can write
+  files and change what a review sees. Lint is never run. npm checks keep their
+  600-second ceiling; `verify -TimeoutSeconds N` replaces it and gives the suite one, which
+  it otherwise does not have. Apart from writing the record, refusing to start beside a
+  running `verify` (below), and redacting key-shaped text in a check's output (below),
+  `review-run` keeps v3.19.0's checks, Reviewer prompt text, hash timing (after the checks)
+  and exit codes; the suite compares
+  it with v3.19.0's own script on both paths, `package.json` and the protocol suite.
+- **`HANDOFF_VERIFY_SKIP` is the operator's opt-out.** A comma-separated list of
+  `typecheck`, `test`, `build`, in any letter case. A skipped check is printed, recorded,
+  shown next to the result on the Verifier line, and named in the Reviewer's prompt as
+  skipped by the operator. A name the current run does not include is printed and recorded
+  as asked, and skips nothing. An unknown name is refused (exit 1, nothing runs; `review-run`
+  refuses it before its confirmation), never ignored. If every discovered check is skipped
+  the result is `none` (exit 3).
+- **Secrets are redacted at the source.** Each check's output passes through the credential
+  gate's own key shapes, with the gate's replacement text, before it is shown, stored or put
+  in a prompt. Redaction applies to what leaves the runner (the summary line, each failing
+  name, the last-lines tail, what is printed and recorded); the suite's `Results` line and
+  failing names are found in the raw text first, so redaction can neither hide one nor
+  change the result. Two rules are the Verifier's own and not the gate's: a private key is
+  replaced as a block, because the gate's shape matches only the header and the key body
+  survived. A key is recognized by its body, not by its header alone. Key material is a run
+  of 24 or more base64 characters that mixes upper-case letters, lower-case letters and
+  digits (the JSON escapes `\/`, `\u002b`, `\u002f` and `\u003d` count as base64
+  characters). On the line of a `-----BEGIN ... PRIVATE KEY-----` marker (PGP's
+  `PRIVATE KEY BLOCK` too) the chain of such runs that follows the marker, with nothing but
+  separators between them (spaces, quotes, a literal `\n`), is replaced in place: a key
+  written on one line. Nothing else on that line is touched. When the marker ends its line,
+  as in a key file or a string literal, a line after it is a body line if one such run
+  reaches the end of the line (quotes, commas, `+`, a literal `\n` aside) with as much text
+  before it as the marker had (a timestamp, `[test] `, a diff marker; escape codes do not
+  count) or with nothing but indentation before it. A key is confirmed by two body lines,
+  or by one and its `END` line; then the body lines are left out and the marker becomes the
+  one `<REDACTED:private key>` that stands for the key, so a long key does not push the
+  lines that say why a check failed out of the last-lines tail. Up to eight other lines may
+  come before the first body line (the header lines of an encrypted or a PGP key, lines
+  another stream wrote) and up to three between body lines; they are kept. Everything else
+  is left as it was: a mention of the header inside a sentence, a stack trace, a path, a
+  digest, a long test name, one base64 value under a mentioned header. There the gate's own
+  header shape replaces only the header. And the passes
+  repeat until one replaces nothing, and the last-lines tail is redacted again after it is
+  cut to 600 characters,
+  because a cut can start inside a value whose first character hid it. The record counts
+  the replacements and one warning line says so. This has to happen on the raw text: JSON
+  writes `'`, `<`, `>` and `&` as `\u` escapes that end in a hex digit, and the gate's
+  look-behind no longer sees a key that follows one. The gate's code and scan list are
+  unchanged, the record is not on that list, and `verify` never exits 13. What the gate gets
+  to see is not unchanged: a key a failing check printed reached v3.19.0's Reviewer prompt
+  and console raw, and for a background `review-run` also `HANDOFF_BACKGROUND.log`; now it
+  reaches none of them. Run side by side, a background `review-run` whose failing check
+  prints four key shapes exits 0 in both versions (in both, the gate cannot open the
+  background log while the run is still writing it, warns and goes on), and only v3.19.0
+  leaves the raw keys in that log and in the prompt. With a real Reviewer the exit code can
+  differ: if the key came back in a capture the gate scans (a verdict that quotes it, or a
+  Codex JSONL stream that holds the prompt), v3.19.0 stopped with exit 13, and this version
+  has given the Reviewer no key to return. That case was not run.
+- **`VERIFY_LAST.json` is the record, bound to the real tree.** One line of ASCII JSON
+  (UTF-8, no BOM; any non-ASCII character is a `\u` escape) in the project root:
+  `handoffVerification`, `writtenBy`, `task`, `head` (or `none`), `result`, `reason`,
+  `checks` (name, command, exit, status, seconds, the last output lines), `skipped`,
+  `skipRequested`, `files`, `treeChanged`, `selfDefined`, `redacted` and `writtenUtc`.
+  `files` is every path `git status` shows, local coordination files excluded by the
+  function the commit plan uses, each with its SHA-256 (`MISSING` for a deleted file),
+  hashed before the checks run; `treeChanged` is what `git status` shows after the checks
+  and not before; `selfDefined` says the task changes its own checks (`package.json` or the
+  suite file is in that tree). The record is deleted at the start of every run and written
+  in one piece at the end, so a crashed run leaves none and no temp file is created. A check
+  that rewrites a file in the tree, or leaves an un-ignored file behind, is reported and
+  makes the record stale at once. `writtenUtc` is written and read in the invariant culture,
+  so a Finnish or Thai system writes the same time a US one does. In three cases the checks
+  still run and decide the exit code, one line says why, and no record is written: `git
+  status` cannot be read; the project is a subfolder of its git repository (`git rev-parse
+  --show-prefix` is not empty), because `git status` names paths from the repository's top
+  and none of them could be bound from here; or `AI_HANDOFF.md` names no Current Task, which
+  every record is bound to. In a subfolder the reader trusts no record either, and the line
+  says there is none and why instead of asking for `verify`.
+- **The reader trusts the record for nothing it does not prove.** `Test-VerifyRecordShape`
+  checks the type and value of every field the record is made of (the number 1, one of the
+  two writers, a parsable time, a non-empty task, a hex `HEAD` or `none`, arrays of the right
+  objects and known names, and in each check a known name, a command, an integer exit code,
+  a known status, a duration that is a non-negative number and a tail that is a string) and
+  recomputes the result from the checks: a check that is not a pass with exit 0 is a fail, a
+  pass needs at least one check, no check is `none`. A field the reader does not know is
+  ignored. Anything else, a truncated file included, is `UNREADABLE`.
+  `Get-VerifyRecordStatus` then gives `pass`, `fail` or `none` only while the task, `HEAD`, the set of changed files and every hash still match;
+  otherwise `stale`, with the reason.
+- **One line says what the record is worth now.** `Get-VerifierLine`: `Verifier: PASS -
+  typecheck, test, build (same tree, <time>)`, `Verifier: PASS, build skipped by the
+  operator - ...`, `Verifier: FAIL - npm run test -> exit 3`, `Verifier: STALE - files
+  changed since the last verification. Run: handoff.ps1 verify`, `Verifier: NOT RUN - run:
+  handoff.ps1 verify`, `Verifier: NO CHECKS - <reason>`, `Verifier: UNREADABLE - ...` or,
+  in a subfolder of a repository, `Verifier: NO RECORD - this project is not the top-level
+  folder of its git repository ...`, with `- this task changes its own checks` where that
+  applies. The commit plan
+  (`commit-check`, `commit-approved`), `work` and `status` print it in `READY_FOR_REVIEW`,
+  `REVIEW_DONE` and `IMPLEMENTED`. It never changes an exit code and never blocks.
+- **It reports; it does not gate.** Nothing in this version refuses on the record. Later
+  versions will build gates on it, which is why it is bound and read this strictly now.
+- **`verify` runs in a process of its own.** Typed in a person's own PowerShell window
+  (`.\scripts\handoff.ps1 verify`), the script runs inside that shell, so a run marker
+  naming the current process would name the terminal, and `stop` would close it. `verify`
+  therefore starts the same script again as a child process: the same PowerShell host, by
+  full path, with `-NoProfile -ExecutionPolicy Bypass -File <this script> verify` and
+  `-TimeoutSeconds` when it was given, in the same console and with no new window. From the
+  ISE, or another program that hosts PowerShell without being a console, the console host of
+  the same PowerShell version runs the child, because such a program would open its own
+  window and run nothing. The first
+  process waits for that child, prints nothing of its own, writes no marker, and exits with
+  the child's exit code. The child knows it is the child through `HANDOFF_VERIFY_PARENT_PID`,
+  which it trusts only when its real parent process is the one named (and when the parent
+  cannot be read, so it never starts another one), and which it removes from its environment
+  at once, so its checks do not inherit it. A background `verify` (from an agent's shell) is
+  already a process of its own and is not started again.
+- **`verify` and other runs.** `verify` is on the background command list: it is refused
+  while a background run is in progress or while a turn that holds a run marker runs in
+  another terminal (an automated Implementer turn of Claude Code or Codex, a read-only Claude
+  Code Reviewer or Master turn, or another `verify`). A Codex read-only Reviewer or Master
+  turn holds no marker, so `verify` is not refused beside it. From an agent's shell it starts
+  in the background without `-Yes` (it asks for no confirmation); `wait` returns its result.
+  While it runs its process holds the run marker, so `status` shows it, role changes wait
+  for it, and `stop` ends that process and its checks and leaves the terminal it was typed
+  in open. While that marker is live and belongs to
+  another process, `cycle`, `run-next`, `loop`, `review-run`, `master-run` and `verify`
+  refuse to start (exit 1) and name the Verifier and its process; only the Verifier's marker
+  does this, so with no `verify` running they start exactly as in v3.19.0. Started beside a
+  running `verify`, a read-only Claude Code turn used to fail with exit 5 for the marker and
+  the record it saw change. At its end `verify` removes the marker only while it is still its
+  own, so it no longer deletes the marker of a turn started after it.
+- **The read-only boundary covers the record.** `review-run` writes it before the Reviewer
+  starts, so a Reviewer turn that rewrites it is refused like one that edits the code. After
+  any read-only boundary violation (`review-run` or `master-run`, exit 5) the record is
+  deleted: that turn cannot be trusted with anything it could reach.
+- **What an Implementer turn leaves.** An automated Implementer turn (`cycle`, `run-next`,
+  `loop`) that ends through the harness leaves no record: the harness deletes it right after
+  the turn, beside the existing post-turn checks. That does not cover a harness that is
+  killed mid-turn, a process the turn left running, or any agent with a shell in a chat
+  window. Two lines of `cycle` and `run-next` around an assisted Implementer turn now name
+  the command: the note before it (`Checks cannot run during this turn (Bash is blocked).
+  Run them after it: handoff.ps1 verify`) and the closing line after it (`Checks were not
+  run in this turn. Run: handoff.ps1 verify`).
+- **A local coordination file.** `VERIFY_LAST.json` is on `$LocalHandoffFiles` (so `cycle`
+  never refuses over it, it never enters a commit plan, and the read-only boundary hashes
+  it), on Bash's `LOCAL_IGNORED` list, in the repository `.gitignore` and the gitignore
+  snippet. An upgrade appends the line to an existing `.gitignore`, in both installers.
+- **Fixed: `install.sh` appended the whole ignore snippet on every run.** It compared the
+  bare name `AI_HANDOFF.md` with whole lines, and the snippet's lines are root-anchored, so it
+  never matched. It now reconciles line by line, as `install.ps1` does: a first install
+  appends the snippet, an upgrade appends only the missing lines, once, under one header.
+- **`doctor`** gains one informational line naming the checks `verify` would run here. It
+  runs nothing.
+- **Bash refuses `verify`** honestly, like `review-run`: a blocked stub that points to
+  PowerShell, exit 1, and its usage lists it with the other PowerShell-only commands.
+- **Docs.** `COMMANDS.md` lists `verify` among the review commands; the five-command card is
+  unchanged. `README.md` (every exit code), `HOW_IT_WORKS.md`, `QUICKSTART.md`, `MASTER.md`
+  ("Do not do the harness's work" and the Verification Gate) and `IMPLEMENTER.md` say what
+  it runs, that build is `verify`'s alone, that it knows `package.json` only (a Python
+  project gets `NO CHECKS`), that it reports and does not block, and that the record is as
+  trustworthy as the machine it runs on: an agent with a shell in a chat window can write
+  any file, this one included.
+- **What the tests prove.** Against real npm in fixture projects: each exit code (0, 1, 3, 5)
+  where it belongs; `typecheck`, `test` and `build` run in order with their ceiling, and lint
+  does not; the record's fields, ASCII without a BOM, and no `*.tmp` file in the project;
+  `STALE` after a file edit, a task change, a new commit, an edit to an undeclared tracked
+  file and an undeclared new file, while editing only the `Changed Files` list changes
+  nothing; a deleted file bound as `MISSING` (PASS while deleted, STALE once restored); a
+  file that cannot be read bound as `UNREADABLE` and never matching; a clean tree bound to
+  `HEAD` alone; a check that rewrites a file in the tree, and one that leaves a file behind,
+  reported and stale at once; a changed `package.json` and an uncommitted suite file shown as
+  the task changing its own checks; sixteen crafted records (a pass with a failing check, no
+  check, `files` null, `[1]`, an unknown writer, a bad time, a pass with exit 1, a string
+  exit code, an unknown skip name, an empty task, a missing field, a truncated file, a
+  negative duration, a duration that is a string, a tail that is a number or null) all
+  `UNREADABLE`, the valid record decoded and re-encoded still PASS, and one with an extra
+  field still PASS. Four key shapes (after `'`, `<`, `&`, and bare) printed by a passing and
+  by a failing check leave nothing key-shaped in the raw record or its decoded tails, and
+  `verify` exits by result; a private key block with and without its `END` line leaves no
+  body line in the record or the output, and keeps the text before it and after `END`; a key
+  shape that cutting the tail creates is redacted and counted. With no Current Task and in a
+  subfolder of a repository, `verify` exits by result and writes no record, and in the
+  subfolder the line says why, before and after an edit and with a record copied there;
+  under `fi-FI` and `th-TH` the record's time is invariant and reads PASS. Through a stand-in
+  suite: the only check, a zero-failure line with exit 4, a failing and a missing `Results`
+  line, a `Results` line on standard error only (it counts), `-TimeoutSeconds` stopping it,
+  and a skip name it does not run recorded as asked. `review-run`, run beside v3.19.0's own
+  script on identical fixtures (passing checks with a build that would fail and write a
+  file, a failing test, no `package.json`, no check script, a passing check that prints key
+  shapes; and through the suite, a `Results` line on standard error only, a failing name on
+  standard error, standard error noise beside a passing line, both streams written in turn,
+  an error record, and a failing name in non-ASCII text), gives the same exit code and a
+  byte-identical Reviewer prompt, and writes the record; a failing check that prints keys
+  reaches the Reviewer redacted; a skipped check is
+  named; an unknown skip name is refused before Codex; a plan review leaves a record byte for
+  byte. A fake Claude Code Reviewer that rewrites the record is refused (exit 5) and no record
+  survives; an honest one is not refused; a fake Claude Code Master that writes a file is
+  refused and no record survives. A fake Implementer leaves no record after `cycle` and
+  `loop`, and an un-ignored record neither stops `cycle` nor enters the commit plan.
+  `verify` is refused during a background run and during a turn in another terminal without
+  touching the record, detaches from an agent's shell without `-Yes` and reports through
+  `wait`, and while running shows in `status`, blocks a role change, and is ended by `stop`
+  with no marker and no record left. Beside a running `verify`, `review-run`, `cycle`, `loop`
+  and `master-run` refuse to start, name it and its process, run nothing and leave its marker;
+  a `verify` whose marker another run replaced leaves that marker when it ends; a `verify`
+  started while `review-run` runs a slow check makes the Claude Code Reviewer turn refuse
+  with exit 1 and the Verifier's name, not exit 5, leaves `AI_HANDOFF.md` as it was, and
+  itself finishes with exit 0 and a valid record. A `verify` typed into a PowerShell
+  session (`& handoff.ps1 verify` in the shell's own process) and ended by `stop` from
+  another process leaves that shell running, and it goes on to its next command; its marker
+  named the child, not the shell, and no marker or record is left. In-process, the shell
+  gets the child's exit code, and the console shows its output, for pass (0), fail (1) and
+  no checks (3), the same as with `-File`; `-TimeoutSeconds 3` and `0` reach the child; a script path with a space
+  works both ways; a check sees no `HANDOFF_VERIFY_PARENT_PID`, even one planted from
+  outside; and a background `verify` writes its output to the log. On the suite path, a
+  passing suite whose test name mentions the key header passes; on the npm path, a failing
+  check whose last lines mention it keeps its tail; a key on one line with `\n` separators
+  leaves no body. Beside v3.19.0's script, `review-run` also gives the same exit code and a
+  byte-identical prompt for a passing suite whose test name mentions the key header, for a
+  `Results` line and a failing name between a `BEGIN` and an `END` header line, and, with
+  `NoDefaultCurrentDirectoryInExePath` removed, for a project folder holding a file named
+  `powershell.exe`. Without git
+  it still runs and writes nothing; a folder named `VERIFY_LAST.json` gives exit 5 and is
+  left alone. In Bash: `verify` is refused, the
+  usage lists it, `commit-check` ignores an un-ignored record, two installs leave no duplicate
+  ignore line, and an upgrade of a v3.19.0 `.gitignore` appends exactly `/VERIFY_LAST.json`
+  once. The private-key rule is run directly on one table. About thirty layouts of a key
+  must lose their body: LF, CRLF and lone CR line ends, no `END` line, indentation, a
+  timestamp, `[test] ` and a diff marker before every line, colour and erase-line codes,
+  encrypted legacy keys, OpenSSH and PGP keys, lines of another stream before and inside
+  the body, string literals as Python, JavaScript and C# write them, a multi-line
+  `Expected:` value, one line with `\n`, `\/`, `\\n` or `\u002b` escapes or with spaces,
+  and the joined last-lines form. And texts with no key must come through with nothing but
+  a mentioned header replaced: Go, Jest and pytest failure output with long paths and test
+  names, a digest line, one-line JSON reports, an aligned `Expected` / `Received` pair with
+  a base64 value, a `Results` line between two mentioned markers. A failing check that
+  prints a key with a prefix leaves no body in the record. A `HANDOFF_VERIFY_PARENT_PID`
+  planted in a shell is not trusted. `verify` started from a host that is not a console
+  PowerShell runs in the console host. A suite line that ends in a lone CR, and failing
+  names separated by one, give v3.19.0's prompt.
+  161 more PowerShell checks and 6 more Bash checks than v3.19.0; 1333 PowerShell + 107
+  Bash protocol tests, 0 failures (one expected SKIP, the literal-quote path).
+- **Not verified:** the Verifier against a real project's own checks beyond the fixture
+  scripts above; the real protocol suite run through `verify` in this repository (about 25
+  minutes, no default timeout); a check that needs a console or reads standard input; `npm`
+  installed as something other than `npm.cmd` or `npm` on `PATH`; a background `verify`
+  started from Codex's shell (the detach was tested through `HANDOFF_RUN_MODE=background`);
+  and the record deletion after an Implementer turn whose process never started, which also
+  deletes the record (the call is not conditional on the start); and the non-ASCII suite
+  case on a machine whose console code page is not UTF-8 (this machine's is 65001; it was
+  compared by hand under code page 437, where the two versions also gave the same prompt);
+  Ctrl+C in a real console while the relaunched `verify` runs; `verify` under a `pwsh` host;
+  and a script path that contains `[` or `]`.
+  The record proves what ran on this machine, not who wrote the file: anything with write
+  access to the project folder can forge one that passes the strict reader.
+- **The reverse order.** A `verify` started after a long command began (while `review-run`
+  runs its checks, or between two turns of a `loop`) is not refused, because that command
+  holds no marker then. Holding the marker through `review-run`'s checks was rejected: a
+  `review-run` killed in that phase (a closed terminal, not `stop`) would leave a stale
+  marker where v3.19.0 left none, and in v3.19.0 a stale marker makes the next Claude Code
+  Master turn or plan review exit 5. Instead the read-only Claude Code turn (`review-run`,
+  `master-run`, and both inside `loop`) checks just before its pre-turn snapshot: while a
+  standalone `verify` runs it does not start, prints the Verifier and its process, and exits
+  1, where it used to exit 5 and report that the Reviewer had changed `HANDOFF_RUN.json` and
+  `VERIFY_LAST.json`. By then the command has written only what v3.19.0 wrote before the
+  turn (the removal of the previous capture of that role, and lines in `HANDOFF_LOOP.log`)
+  and, for `review-run`, the record of its own checks; `AI_HANDOFF.md` is untouched. A Codex
+  read-only turn has no snapshot comparison and is unaffected. The same place removes a
+  `verify` marker whose process is gone (a `verify` killed by closing its terminal), so that
+  it is not in the snapshot and the turn overwriting it is not reported as a change; a stale
+  marker of any other kind is left as v3.19.0 left it.
+- **Known limits.** Two small windows remain, from the code: a `verify` that starts after
+  that check and before the turn writes its own marker (the pre-turn snapshot, the prompt
+  files and the start of the runner lie between), and one that starts after the turn clears
+  its marker and before the post-turn snapshot, passes its own start check and still gives
+  the old exit 5. While a check runs, its raw output (before
+  redaction) is in two temporary files under `%TEMP%`; they are deleted when the check ends,
+  but a run killed by `stop` or by closing its terminal leaves them behind. A project on a
+  UNC path (`\\server\share\...`) is not supported by the suite path: `cmd` refuses a UNC
+  working folder, so the suite reads as `INCONCLUSIVE` (v3.19.0's `review-run` already
+  stopped earlier on such a path). The private-key rule leaves a body
+  line shorter than 24 characters (the last line of most keys). It does not see a key whose
+  marker is URL-encoded, a key with a single body line and no `END` line, a key whose lines
+  carry prefixes of different lengths (indentation aside), or a body that starts more than
+  eight lines after its marker; and after a marker that ends its line it takes two or more
+  indented lines of mixed base64 for a key. It was last revised after the sixth review and
+  checked by its table, not by a further independent review.
+  From the ISE, the child's output may
+  not appear in the ISE pane (not checked on an ISE): the exit code comes back, and
+  `status` shows the result; a console window shows everything. Typed in a PowerShell
+  window, `verify`
+  writes to the console directly, so that shell's own redirection (`*>`,
+  `Start-Transcript`) does not capture its output; run it as
+  `powershell -File scripts\handoff.ps1 verify` to capture it. On the suite path, `cmd`
+  expands a `%NAME%` sequence in the path of the PowerShell host, and the suite then reads
+  as `INCONCLUSIVE`.
+
 ## 3.19.0 - Five Commands, One Click
 
 - **The information was there; nobody could find the five commands that matter.** The

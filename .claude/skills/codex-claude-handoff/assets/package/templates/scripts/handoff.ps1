@@ -45,6 +45,13 @@ if ($CopyPrompt) { $Clip = $true }
 # v3.11.0: kept so a background run can be relaunched with exactly the arguments given.
 $ScriptBoundParameters = @{} + $PSBoundParameters
 
+# v3.20.0: verify runs its checks in a process of its own (Invoke-Verify). The process it
+# starts is told the starter's id through this variable, which is taken out of the
+# environment at once, so nothing this run starts inherits it.
+$VerifyParentVariable = "HANDOFF_VERIFY_PARENT_PID"
+$VerifyParentClaim = [System.Environment]::GetEnvironmentVariable($VerifyParentVariable, "Process")
+if ($null -ne $VerifyParentClaim) { [System.Environment]::SetEnvironmentVariable($VerifyParentVariable, $null, "Process") }
+
 # v3.10.1: an Implementer turn that edits several files routinely needs more than three
 # minutes. At 180 seconds a real turn was killed mid-edit and left partial work that took
 # a review and a correction round to repair. cycle and loop default to 600 seconds; an
@@ -877,6 +884,9 @@ $LegacyImplementerCommandName = "CLAUDE_IMPLEMENTER_COMMAND.md"
 
 # Marker written while an automated turn is in flight (v3.4.2). Local and gitignored.
 $RunMarkerName = "HANDOFF_RUN.json"
+# v3.20.0: the kind the standalone Verifier writes. The long commands refuse to start while
+# a live marker of this kind belongs to another process; no other kind triggers that.
+$VerifyRunMarkerKind = "Verifier (handoff.ps1 verify)"
 
 # Marker and output of a run started in the background from an agent window (v3.11.0).
 $BackgroundMarkerName = "HANDOFF_BACKGROUND.json"
@@ -908,6 +918,11 @@ $LocalHandoffFiles = $LocalHandoffFiles + @(".ai/roles/ROLE_ASSIGNMENT.md")
 # in the read-only boundary: a Master or Reviewer turn cannot rewrite what a double-click runs.
 $LauncherFileName = "HANDOFF.cmd"
 $LocalHandoffFiles = $LocalHandoffFiles + @($LauncherFileName)
+# v3.20.0: the Verifier's record. Gitignored, but on this list for the same three reasons:
+# cycle never refuses over it, it never enters a commit plan, and the read-only boundary
+# hashes it, so a Reviewer turn cannot rewrite the record review-run wrote before it.
+$VerifyRecordName = "VERIFY_LAST.json"
+$LocalHandoffFiles = $LocalHandoffFiles + @($VerifyRecordName)
 
 # --- v3.5.0: permission follows the ROLE, not the tool ---
 #
@@ -3626,7 +3641,7 @@ function Invoke-Wait {
     Write-Host ""
     if (-not $state.Present) {
         Write-Host "wait: nothing to wait for."
-        Write-Host "No background run is recorded in this project. Runs start from cycle, loop, review-run or master-run."
+        Write-Host "No background run is recorded in this project. Runs start from cycle, loop, review-run, master-run or verify."
         Write-Host ""
         exit 1
     }
@@ -3734,7 +3749,10 @@ function Write-PushReminder {
 # started from an agent's shell, it relaunches itself as a detached process and returns
 # at once. There is nothing left to wait on, so there is nothing to check. The agent is
 # told to end its turn; Windows shows a notification when the run finishes.
-$BackgroundCommands = @("cycle", "run-next", "loop", "review-run", "master-run")
+# v3.20.0: verify too. It is refused while another run is in progress (a record rewritten
+# inside a Reviewer's read-only snapshot would read as the Reviewer's edit), and from an
+# agent's shell it detaches, so a long suite is not killed with the tool call.
+$BackgroundCommands = @("cycle", "run-next", "loop", "review-run", "master-run", "verify")
 
 function Get-AgentShell {
     $result = @{ IsAgent = $false; Agent = ""; Reason = "" }
@@ -3863,7 +3881,8 @@ function Write-BackgroundAgentInstruction {
 
 function Start-BackgroundRun {
     param([hashtable]$Agent)
-    if (-not $Yes) {
+    # verify asks for no confirmation, so it needs no -Yes to run detached.
+    if (-not $Yes -and $Command -ne "verify") {
         Write-Host ""
         Write-Host "$($Command): not started."
         Write-Host "Reason:      run from an agent window ($($Agent.Agent), $($Agent.Reason)) without -Yes."
@@ -3888,7 +3907,7 @@ function Start-BackgroundRun {
     # is copied: no token or key is ever written to the launcher file.
     $envLines = [System.Collections.Generic.List[string]]::new()
     $envLines.Add('$env:Path = ' + (ConvertTo-PowerShellLiteral $env:Path))
-    foreach ($item in @(Get-ChildItem Env: | Where-Object { ($_.Name -match '^HANDOFF_(CLAUDE|CODEX)_MODEL_') -or ($_.Name -eq 'CODEX_CLI') -or ($_.Name -eq 'HANDOFF_BACKGROUND_NO_NOTIFY') -or ($_.Name -eq 'HANDOFF_BACKGROUND_NO_WINDOW') })) {
+    foreach ($item in @(Get-ChildItem Env: | Where-Object { ($_.Name -match '^HANDOFF_(CLAUDE|CODEX)_MODEL_') -or ($_.Name -eq 'CODEX_CLI') -or ($_.Name -eq 'HANDOFF_VERIFY_SKIP') -or ($_.Name -eq 'HANDOFF_BACKGROUND_NO_NOTIFY') -or ($_.Name -eq 'HANDOFF_BACKGROUND_NO_WINDOW') })) {
         $envLines.Add('$env:' + $item.Name + ' = ' + (ConvertTo-PowerShellLiteral $item.Value))
     }
 
@@ -4400,6 +4419,27 @@ try {
     # because this function writes them itself, after the boundary has been checked.
     $boundaryExclude = @($ReviewJsonlName, $ReviewLastName, $MasterJsonlName, $MasterLastName,
                          $LegacyReviewJsonlName, $LegacyReviewLastName, $LegacyMasterJsonlName, $LegacyMasterLastName)
+    # v3.20.0: a verify started in another terminal after this command began (during
+    # review-run's checks, or between two loop turns) holds the run marker and rewrites
+    # VERIFY_LAST.json. Both are inside the boundary, so the turn would be reported as having
+    # changed them. Only the standalone Verifier's marker refuses here; nothing has been
+    # captured yet and AI_HANDOFF.md has not been touched.
+    $verifierRun = Get-RunMarkerState
+    if ($verifierRun.Alive -and ($verifierRun.ProcessId -ne $PID) -and ($verifierRun.Kind -ceq $VerifyRunMarkerKind)) {
+        Remove-Item $tmpOut, $tmpErr, $promptFile, $sysPromptFile, $runnerScript -Force -ErrorAction SilentlyContinue
+        Write-Host ""
+        Write-Host "$($Command): the read-only $TurnRole turn was not started - the Verifier (handoff.ps1 verify) is running in this project."
+        Write-Host "  Running:   $($verifierRun.Kind), process $($verifierRun.ProcessId), started $($verifierRun.StartedUtc) UTC"
+        Write-Host "  Wait for it to finish, or stop it (.\scripts\handoff.ps1 stop), then run $Command again."
+        Write-Host "No $TurnRole turn ran, nothing was captured, and AI_HANDOFF.md was not changed by this turn."
+        Write-Host ""
+        exit 1
+    }
+    # A verify that was killed (a closed terminal) leaves its marker behind and nothing clears
+    # it. It is the Verifier's own file, not a turn's: it is removed here so it stays out of
+    # the snapshot, where this turn overwriting it would be reported as the turn's change. A
+    # stale marker of any other kind is left exactly as v3.19.0 left it.
+    if ($verifierRun.Present -and $verifierRun.Stale -and ($verifierRun.Kind -ceq $VerifyRunMarkerKind)) { Clear-RunMarker }
     $preSnapshot = Get-ReadOnlyBoundarySnapshot -ExcludePaths $boundaryExclude
 
     try {
@@ -5173,6 +5213,7 @@ function Invoke-Work {
     Write-Host "Current Task: $CurrentTask"
     Write-BackgroundStatusLine
     Write-PushReminder
+    Write-VerifierStatusLine
     Write-Host ""
     if (Write-NextTurnGeneratedWarning) { Write-Host "" }
     # v3.17.0: say it out loud when one tool reviews its own role's work.
@@ -5743,6 +5784,22 @@ function Invoke-Doctor {
         Write-DoctorLine "OK" "No automated turn is running."
     }
 
+    # v3.20.0: discovery only; doctor runs nothing.
+    $doctorVerifierPlan = Get-VerifierPlan
+    $doctorVerifierSkip = Get-VerifySkipSetting
+    $doctorVerifierLine = switch ($doctorVerifierPlan.Kind) {
+        "suite" { "Verifier: verify would run the protocol suite ($VerifySuiteRelativePath, no default timeout). Nothing was run." }
+        "npm"   { "Verifier: verify would run " + ((@($doctorVerifierPlan.Checks | ForEach-Object { $_.Command })) -join ', ') + " (from package.json, 600s each; lint is never run). Nothing was run." }
+        "unavailable" { "Verifier: verify cannot run checks here - $($doctorVerifierPlan.Reason); it would exit 3." }
+        default { "Verifier: no checks to run - $($doctorVerifierPlan.Reason); verify would exit 3." }
+    }
+    if (-not $doctorVerifierSkip.Ok) {
+        $doctorVerifierLine += " HANDOFF_VERIFY_SKIP is invalid, so verify and review-run would refuse it."
+    } elseif (@($doctorVerifierSkip.Names).Count -gt 0) {
+        $doctorVerifierLine += " HANDOFF_VERIFY_SKIP skips: $(@($doctorVerifierSkip.Names) -join ', ')."
+    }
+    Write-DoctorLine "INFO" $doctorVerifierLine
+
     $doctorModelSelection = Resolve-ModelSelection -ForState $doctorStatus.State -HandoffProfile $doctorStatus.ModelProfile -CommandProfile $ModelProfile -CommandModel $Model -CodexCommandModel $CodexModel -CodexCommandEffort $CodexEffort
     if ($doctorModelSelection.Ok) {
         Write-DoctorLine "OK" "Model routing: profile=$($doctorModelSelection.EffectiveProfile); Claude model=$($doctorModelSelection.ClaudeModel); source=$($doctorModelSelection.Source); Codex model=$($doctorModelSelection.CodexModel); Codex source=$($doctorModelSelection.CodexSource); Codex effort=$($doctorModelSelection.CodexEffort); effort source=$($doctorModelSelection.CodexEffortSource)"
@@ -5954,6 +6011,7 @@ function Invoke-Status {
     } else {
         Write-Host "Commit:       $CommitStatus"
     }
+    Write-VerifierStatusLine
     $skillAdapter = Join-Path (Get-Location) ".agents/skills/codex-claude-handoff/SKILL.md"
     if (Test-Path $skillAdapter) {
         Write-Host "Protocol:     installed (canonical: .ai/skills/codex-claude-handoff/; roles: .ai/roles/ROLE_ASSIGNMENT.md)"
@@ -6814,6 +6872,8 @@ function Show-CommitPlan {
     if ($Plan.SingleVendor) {
         Write-Host "Review:                     $(Get-SingleVendorReviewLine -Tool $Binding.Reviewer)"
     }
+    # v3.20.0: shown, never decided on. The plan's Ok and every exit code stay as they were.
+    Write-VerifierStatusLine
     Write-Host ""
 
     Write-Host "Files from AI_HANDOFF.md Changed Files (local coordination files excluded):"
@@ -7712,122 +7772,987 @@ function Invoke-ReviewCheck {
 # expensive place to do it. The protocol now runs the project's own typecheck and test
 # scripts outside the sandbox, the way it runs its own suite. Lint is left out on purpose:
 # a lint backlog that predates the task would block every review.
-function Get-ProjectCheckEvidence {
-    $notFound = "NOT RUN - scripts/protocol-tests.ps1 was not found in this repository and package.json declares no typecheck or test script. Treat readiness as unverified and return BLOCKED."
+# --- v3.20.0: the Verifier ("Proof by Exit Code") ---
+#
+# Until v3.20.0 review-run ran the project's checks only to paste a text summary into the
+# Reviewer's prompt. Nothing was stored, and no other command could run or read them. Now
+# one runner discovers the checks, runs them outside any sandbox, decides by exit code
+# alone, and writes one record, VERIFY_LAST.json, bound to the task, HEAD and the working
+# tree: every path git status shows (local coordination files excluded) and its SHA-256.
+# `verify` and the code-review path of review-run share the runner. In this version the
+# record is reported (work, status, the commit plan) and nothing blocks on it, and
+# review-run keeps exactly the checks, prompt inputs and exit codes it had: later gates will
+# rest on the record, so it must be exact, and nothing else may change because of it.
+#
+# What the record shows: that handoff.ps1, on this machine, ran these commands against this
+# tree at this HEAD for this task and saw these exit codes. What it does not show: it is a
+# local file with no secret behind it. Anything with a shell in this folder, an agent in a
+# chat window included, can write one; it is as trustworthy as the machine it runs on. An
+# automated Implementer turn that ends through the harness leaves none, because the harness
+# deletes it after the turn.
+#
+# Discovery: the protocol suite when scripts/protocol-tests.ps1 exists, otherwise the
+# package.json scripts typecheck, test and build (verify) or typecheck and test (review-run,
+# as before: a build can write files and change what a review sees), each only if declared.
+# Lint is left out on purpose: a lint backlog that predates the task would fail every run.
+# package.json is the only project file it reads.
+$VerifierCheckOrder = @("typecheck", "test", "build")
+$ReviewCheckOrder = @("typecheck", "test")
+$VerifySuiteRelativePath = "scripts/protocol-tests.ps1"
+$VerifySelfDefiningFiles = @("package.json", $VerifySuiteRelativePath)
+
+# HANDOFF_VERIFY_SKIP: a comma-separated list of check names the operator does not want run.
+# An unknown name is refused, never ignored: a typo must not run a check meant to be skipped.
+function Get-VerifySkipSetting {
+    $result = @{ Ok = $true; Names = @(); Error = "" }
+    $raw = [string]$env:HANDOFF_VERIFY_SKIP
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $result }
+    $names = [System.Collections.Generic.List[string]]::new()
+    $unknown = [System.Collections.Generic.List[string]]::new()
+    foreach ($part in ($raw -split ',')) {
+        $name = $part.Trim()
+        if ($name -eq "") { continue }
+        $lower = $name.ToLowerInvariant()
+        if ($VerifierCheckOrder -notcontains $lower) { $unknown.Add($name); continue }
+        if (-not $names.Contains($lower)) { $names.Add($lower) }
+    }
+    $result.Names = $names.ToArray()
+    if ($unknown.Count -gt 0) {
+        $result.Ok = $false
+        $result.Error = "HANDOFF_VERIFY_SKIP names '$([string]::Join("', '", $unknown))', which is not a check the Verifier runs. Valid names: typecheck, test, build (comma-separated). An unknown name is refused rather than ignored, so a typo cannot run a check you meant to skip."
+    }
+    return $result
+}
+
+# Discovery only: what the Verifier would run here. Nothing is executed, so doctor uses it.
+# Kind: suite | npm | none (nothing to run) | unavailable (the runner cannot run).
+# -Names is the package.json scripts this caller runs; the wording names exactly those.
+function Get-VerifierPlan {
+    param([string[]]$Names = $VerifierCheckOrder)
+    $plan = @{ Kind = "none"; Checks = @(); Reason = ""; Summary = ""; NpmPath = "" }
+    $suite = Join-Path (Get-Location) $VerifySuiteRelativePath
+    if (Test-Path -LiteralPath $suite -PathType Leaf) {
+        $plan.Kind = "suite"
+        $plan.Checks = @([ordered]@{ Name = "protocol-tests"; Command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File $VerifySuiteRelativePath" })
+        return $plan
+    }
+    $declaredText = if ($Names.Count -le 2) { [string]::Join(" or ", $Names) } else { [string]::Join(", ", $Names[0..($Names.Count - 2)]) + " or " + $Names[-1] }
+    $notFound = "NOT RUN - scripts/protocol-tests.ps1 was not found in this repository and package.json declares no $declaredText script. Treat readiness as unverified and return BLOCKED."
     $packagePath = Join-Path (Get-Location) "package.json"
-    if (-not (Test-Path -LiteralPath $packagePath)) { return $notFound }
+    if (-not (Test-Path -LiteralPath $packagePath -PathType Leaf)) {
+        $plan.Reason = "there is no package.json, the only project file the Verifier reads"
+        $plan.Summary = $notFound
+        return $plan
+    }
     try {
         $package = [System.IO.File]::ReadAllText($packagePath) | ConvertFrom-Json -ErrorAction Stop
     } catch {
-        return "NOT RUN - package.json could not be parsed, so no project check was run. Treat readiness as unverified and return BLOCKED."
+        $plan.Kind = "unavailable"
+        $plan.Reason = "package.json could not be parsed"
+        $plan.Summary = "NOT RUN - package.json could not be parsed, so no project check was run. Treat readiness as unverified and return BLOCKED."
+        return $plan
     }
-    $names = @()
+    $found = @()
     if ($null -ne $package -and $null -ne $package.scripts) {
-        foreach ($candidate in @("typecheck", "test")) {
+        foreach ($candidate in $Names) {
             $entry = $package.scripts.PSObject.Properties[$candidate]
             if ($null -ne $entry -and -not [string]::IsNullOrWhiteSpace([string]$entry.Value) -and ([string]$entry.Value) -notmatch 'no test specified') {
-                $names += $candidate
+                $found += $candidate
             }
         }
     }
-    if ($names.Count -eq 0) { return $notFound }
+    if ($found.Count -eq 0) {
+        $plan.Reason = "package.json declares none of " + [string]::Join(", ", $Names)
+        $plan.Summary = $notFound
+        return $plan
+    }
     $npm = Get-Command npm.cmd -ErrorAction SilentlyContinue
     if ($null -eq $npm) { $npm = Get-Command npm -ErrorAction SilentlyContinue }
     if ($null -eq $npm) {
-        return "NOT RUN - package.json declares $($names -join ' and ') but npm is not available. Treat readiness as unverified and return BLOCKED."
+        $plan.Kind = "unavailable"
+        $plan.Reason = "package.json declares $($found -join ', ') but npm is not available"
+        $plan.Summary = "NOT RUN - package.json declares $($found -join ' and ') but npm is not available. Treat readiness as unverified and return BLOCKED."
+        return $plan
     }
-    $results = @()
-    $allPassed = $true
-    foreach ($name in $names) {
-        Write-Host "Running the project's '$name' script for review evidence (outside the sandbox)..."
-        $run = Invoke-ProjectCheck -NpmPath $npm.Source -ScriptName $name -CheckTimeoutSeconds 600
-        if ($run.ExitCode -ne 0) { $allPassed = $false; $results += "npm run $name -> $($run.Status) (last output: $($run.Tail))" }
-        else { $results += "npm run $name -> $($run.Status)" }
-    }
-    $verdictText = if ($allPassed) { "All project checks passed." } else { "At least one project check failed or did not finish, so return BLOCKED." }
-    $summary = "PROJECT CHECKS (run by handoff.ps1; this repository has no protocol suite): " + ($results -join "; ") + ". " + $verdictText +
-        " These are the project's own scripts: if package.json or a check's configuration is among the files under review, the change defines its own evidence, so verify it rather than trust it. Lint is not run."
-    Write-Host "  $summary"
-    return $summary
+    $plan.Kind = "npm"
+    $plan.NpmPath = $npm.Source
+    $plan.Checks = @($found | ForEach-Object { [ordered]@{ Name = $_; Command = "npm run $_" } })
+    return $plan
 }
 
+# A check's output passes through the credential gate's own key shapes before it is shown,
+# stored or put in a prompt, with the gate's replacement text. Redacting the raw text here
+# matters: once the text is JSON-encoded, a key after ' < > or & follows a \u escape that
+# ends in a hex digit, and the gate's look-behind no longer sees it as a key.
+#
+# Two Verifier-only rules on top of the gate's shapes, which the gate itself does not use:
+# a private key goes as a block, because the gate's shape matches only the header and the
+# key body would survive; and the passes repeat until one replaces nothing (at most five),
+# because a replacement can leave a key shape that the look-behind hid.
+#
+# A key is recognized by its body, not by its header alone. Key material is a run of 24 or
+# more base64 characters that mixes upper-case letters, lower-case letters and digits (the
+# JSON escapes \/ and \u002b, \u002f, \u003d count as base64 characters); a path, a hex
+# digest or a plain word is not.
+#   On the marker's own line (-----BEGIN ... PRIVATE KEY-----, PGP's "PRIVATE KEY BLOCK"
+# too) the chain of such runs that follows the marker, with only separators between them,
+# is replaced in place: a key written on one line. Nothing else on that line is touched.
+#   When the marker ends its line, as in a key file or a string literal, a line after it is
+# a body line if one such run reaches the end of the line (quotes, commas, "+", a literal
+# \n aside), with as much text before it as the marker had, or with nothing but indentation
+# before it; escape codes do not count. Up to eight other lines may come before the first
+# body line and up to three between body lines; they are kept. A key is confirmed by two
+# body lines, or by one and its END line: then the body lines are left out and the marker
+# becomes the one mark that stands for the key. Unconfirmed, everything is given back as it
+# was, and only the header is replaced, by the gate's own shape.
+$VerifyKeyBeginPattern = '-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----'
+$VerifyKeyEndPattern = '-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----'
+$VerifyKeyRunPattern = '(?:[A-Za-z0-9+=]|\\?/|\\u00(?:2[bBfF]|3[dD])){24,}'
+$VerifyKeySeparatorPattern = '(?:[\s"'',;+|]|\\{1,2}[rn])*'
+$VerifyKeyDecorPattern = '^(?:[\s"'',;+]|\\{1,2}[rn])*$'
+$VerifyEscapeCodePattern = '\x1b\[[0-9;?]*[A-Za-z]'
+function Hide-PrivateKeyBlockText {
+    param([string]$Text)
+    $result = @{ Text = [string]$Text; Count = 0 }
+    if ([string]::IsNullOrEmpty($Text)) { return $result }
+    $beginRx = New-Object System.Text.RegularExpressions.Regex($VerifyKeyBeginPattern)
+    if (-not $beginRx.IsMatch($Text)) { return $result }
+    $endRx = New-Object System.Text.RegularExpressions.Regex($VerifyKeyEndPattern)
+    $runRx = New-Object System.Text.RegularExpressions.Regex($VerifyKeyRunPattern)
+    $chainRx = New-Object System.Text.RegularExpressions.Regex('\G(' + $VerifyKeySeparatorPattern + ')(' + $VerifyKeyRunPattern + ')')
+    $decorRx = New-Object System.Text.RegularExpressions.Regex($VerifyKeyDecorPattern)
+    $escapeRx = New-Object System.Text.RegularExpressions.Regex($VerifyEscapeCodePattern)
+    $lineEndRx = New-Object System.Text.RegularExpressions.Regex('\r\n|\r|\n')
+    $blankRx = New-Object System.Text.RegularExpressions.Regex('^\s*$')
+    $upperRx = New-Object System.Text.RegularExpressions.Regex('[A-Z]')
+    $lowerRx = New-Object System.Text.RegularExpressions.Regex('[a-z]')
+    $digitRx = New-Object System.Text.RegularExpressions.Regex('[0-9]')
+    $lineBreaks = [char[]]@([char]13, [char]10)
+    $mark = "<REDACTED:private key>"
+    $sb = New-Object System.Text.StringBuilder
+    $pos = 0
+    $count = 0
+    # The line that holds the marker, kept between markers on the same line so that a long
+    # line with many keys is read once.
+    $lineStart = 0
+    $lineStop = -1
+    $lineEndLen = 0
+    while ($pos -lt $Text.Length) {
+        $begin = $beginRx.Match($Text, $pos)
+        if (-not $begin.Success) { break }
+        [void]$sb.Append($Text, $pos, $begin.Index - $pos)
+        $markerAt = $sb.Length
+        [void]$sb.Append($begin.Value)
+        if (($lineStop -lt 0) -or ($begin.Index -ge $lineStop)) {
+            $lineStart = if ($begin.Index -gt 0) { $Text.LastIndexOfAny($lineBreaks, $begin.Index - 1) + 1 } else { 0 }
+            $lineEnd = $lineEndRx.Match($Text, $begin.Index)
+            if ($lineEnd.Success) { $lineStop = $lineEnd.Index; $lineEndLen = $lineEnd.Length } else { $lineStop = $Text.Length; $lineEndLen = 0 }
+        }
+        $pos = $begin.Index + $begin.Length
+        $hit = $false
+        # The marker's own line, up to the END marker when it is on the same line. A key
+        # written on one line is the marker, then key-like runs with nothing but separators
+        # between them (spaces, quotes, a literal \n). That chain is replaced in place and
+        # nothing else on the line is touched, so a path or a snapshot further along a long
+        # line stays as it is.
+        $end = $endRx.Match($Text, $pos, $lineStop - $pos)
+        $segmentStop = if ($end.Success) { $end.Index } else { $lineStop }
+        $segment = $Text.Substring($pos, $segmentStop - $pos)
+        $at = 0
+        while ($at -lt $segment.Length) {
+            $link = $chainRx.Match($segment, $at)
+            if (-not $link.Success) { break }
+            $run = $link.Groups[2].Value
+            if (-not ($upperRx.IsMatch($run) -and $lowerRx.IsMatch($run) -and $digitRx.IsMatch($run))) { break }
+            [void]$sb.Append($link.Groups[1].Value)
+            [void]$sb.Append($mark)
+            $at = $link.Index + $link.Length
+            $hit = $true
+        }
+        if ($end.Success) {
+            [void]$sb.Append($segment, $at, $segment.Length - $at)
+            [void]$sb.Append($end.Value)
+            $pos = $end.Index + $end.Length
+        } elseif ($beginRx.Match($Text, $pos + $at, $lineStop - $pos - $at).Success) {
+            # Another marker further along the same line: that one is looked at next.
+            $pos = $pos + $at
+        } else {
+            [void]$sb.Append($segment, $at, $segment.Length - $at)
+            $pos = $lineStop
+            # The lines after it belong to the key only when the marker ended its line, as it
+            # does in a key file or in a string literal. A mention inside a sentence starts
+            # nothing.
+            $afterMarker = if ($segment.IndexOf([char]27) -ge 0) { $escapeRx.Replace($segment, '') } else { $segment }
+            if ($decorRx.IsMatch($afterMarker) -and ($lineEndLen -gt 0)) {
+                $markerPrefix = $escapeRx.Replace($Text.Substring($lineStart, $begin.Index - $lineStart), '').Length
+                $windowStart = $pos
+                $window = New-Object System.Text.StringBuilder
+                $prevStop = $lineStop
+                $prevEndLen = $lineEndLen
+                $gap = 0
+                $bodyLines = 0
+                $closed = $false
+                while ($prevEndLen -gt 0) {
+                    $nextStart = $prevStop + $prevEndLen
+                    if ($nextStart -ge $Text.Length) { break }
+                    $nextEnd = $lineEndRx.Match($Text, $nextStart)
+                    $nextStop = if ($nextEnd.Success) { $nextEnd.Index } else { $Text.Length }
+                    $nextEndLen = if ($nextEnd.Success) { $nextEnd.Length } else { 0 }
+                    $line = $Text.Substring($nextStart, $nextStop - $nextStart)
+                    $hasDashes = $line.Contains('-----')
+                    $lineClose = if ($hasDashes) { $endRx.Match($line) } else { [System.Text.RegularExpressions.Match]::Empty }
+                    if ($lineClose.Success) {
+                        # The END line closes the block and is kept.
+                        [void]$window.Append($Text, $prevStop, $prevEndLen)
+                        [void]$window.Append($line, 0, $lineClose.Index + $lineClose.Length)
+                        $pos = $nextStart + $lineClose.Index + $lineClose.Length
+                        $closed = $true
+                        break
+                    }
+                    if ($hasDashes -and $beginRx.IsMatch($line)) { break }
+                    # A body line: one key-like run that reaches the end of the line (quotes,
+                    # commas, a literal \n and spaces aside), with as much text before it as
+                    # the marker had, or with nothing but indentation before it. Escape codes
+                    # are taken out before looking.
+                    $isBody = $false
+                    $plain = if ($line.IndexOf([char]27) -ge 0) { $escapeRx.Replace($line, '') } else { $line }
+                    $runs = $runRx.Matches($plain)
+                    if ($runs.Count -gt 0) {
+                        $last = $runs[$runs.Count - 1]
+                        if ($upperRx.IsMatch($last.Value) -and $lowerRx.IsMatch($last.Value) -and $digitRx.IsMatch($last.Value)) {
+                            if (($last.Index -eq $markerPrefix) -or $blankRx.IsMatch($plain.Substring(0, $last.Index))) {
+                                $isBody = $decorRx.IsMatch($plain.Substring($last.Index + $last.Length))
+                            }
+                        }
+                    }
+                    if ($isBody) {
+                        # Left out, with the line break that led to it: the mark that replaces
+                        # the marker stands for the whole key, and a long key must not push the
+                        # lines that say why a check failed out of the last-lines tail.
+                        $bodyLines++
+                        $gap = 0
+                    } else {
+                        # Not key body. A few such lines may sit inside a key (the header
+                        # lines of an encrypted or a PGP key, a line another stream wrote);
+                        # they are kept as they are. Too many in a row end the block.
+                        $gap++
+                        $limit = if ($bodyLines -gt 0) { 4 } else { 9 }
+                        if ($gap -ge $limit) { break }
+                        [void]$window.Append($Text, $prevStop, $prevEndLen)
+                        [void]$window.Append($line)
+                    }
+                    $pos = $nextStop
+                    $prevStop = $nextStop
+                    $prevEndLen = $nextEndLen
+                }
+                # A key is confirmed by two body lines, or by one and its END line. One line
+                # that only looks like key body (a base64 value under a mentioned header) is
+                # given back as it was, with everything around it.
+                if (($bodyLines -ge 2) -or ($closed -and ($bodyLines -ge 1))) {
+                    [void]$sb.Append($window.ToString())
+                    $hit = $true
+                } else {
+                    [void]$sb.Append($Text, $windowStart, $pos - $windowStart)
+                }
+            }
+            $lineStop = -1
+        }
+        if ($hit) {
+            [void]$sb.Remove($markerAt, $begin.Length)
+            [void]$sb.Insert($markerAt, $mark)
+            $count++
+        }
+    }
+    if ($pos -lt $Text.Length) { [void]$sb.Append($Text, $pos, $Text.Length - $pos) }
+    $result.Text = $sb.ToString()
+    $result.Count = $count
+    return $result
+}
+function Hide-CredentialText {
+    param([string]$Text)
+    $count = 0
+    $redacted = [string]$Text
+    for ($pass = 0; $pass -lt 5; $pass++) {
+        $passCount = 0
+        $blocks = Hide-PrivateKeyBlockText -Text $redacted
+        if ($blocks.Count -gt 0) {
+            $passCount += $blocks.Count
+            $redacted = $blocks.Text
+        }
+        foreach ($shape in $script:CredentialContentPatterns) {
+            $hits = [regex]::Matches($redacted, $shape.Rx)
+            if ($hits.Count -gt 0) {
+                $passCount += $hits.Count
+                $redacted = [regex]::Replace($redacted, $shape.Rx, "<REDACTED:$($shape.Why)>")
+            }
+        }
+        $count += $passCount
+        if ($passCount -eq 0) { break }
+    }
+    return @{ Text = $redacted; Count = $count }
+}
+
+# One check as a child process with a ceiling; 0 seconds means no ceiling (the protocol
+# suite by default). Start-Process does not quote a multi-word argument, so every argument
+# passed here is one word: the suite is named by its relative path, which has no space.
+# -MergeStreams (the protocol suite): standard error joins standard output in one stream, in
+# the order written, decoded as PowerShell decodes a native command's output. That is what
+# v3.19.0's "& powershell.exe ... 2>&1" gave review-run, so the Results line and the failing
+# names are read from the same text as before. npm checks keep two streams, stdout first, as
+# v3.19.0's npm runner did; their tail is the only output a Reviewer prompt carries.
 function Invoke-ProjectCheck {
-    param([string]$NpmPath, [string]$ScriptName, [int]$CheckTimeoutSeconds)
+    param([string]$FilePath, [string[]]$ArgumentList, [int]$CheckTimeoutSeconds = 0, [switch]$MergeStreams)
     $tmpOut = [System.IO.Path]::GetTempFileName()
     $tmpErr = [System.IO.Path]::GetTempFileName()
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
     try {
-        $proc = Start-Process -FilePath $NpmPath -ArgumentList @('run', $ScriptName) -NoNewWindow -PassThru `
+        $startFile = $FilePath
+        $startArgs = $ArgumentList
+        if ($MergeStreams) {
+            # Both programs by full path: cmd looks in the current folder before PATH, so a
+            # bare name would run a powershell.exe planted in the project. The host is found
+            # as v3.19.0's "& powershell.exe" found it (a PATH lookup that never uses the
+            # current folder); /s takes the outer quotes off and keeps the quoted host path.
+            $suiteHost = (Get-Command -Name $FilePath -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $startFile = Join-Path $env:SystemRoot 'System32\cmd.exe'
+            $startArgs = @('/d', '/s', '/c', ('""' + $suiteHost + '" ' + (@($ArgumentList) -join ' ') + ' 2>&1"'))
+        }
+        $proc = Start-Process -FilePath $startFile -ArgumentList $startArgs -NoNewWindow -PassThru `
             -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
         try { $null = $proc.Handle } catch { }
-        if ($proc.WaitForExit($CheckTimeoutSeconds * 1000)) {
+        $waitMs = -1
+        if ($CheckTimeoutSeconds -gt 0) { $waitMs = $CheckTimeoutSeconds * 1000 }
+        $timedOut = $false
+        if ($proc.WaitForExit($waitMs)) {
             $code = $proc.ExitCode
             if ($null -eq $code) { $code = -1; $status = "exit code unavailable" } else { $status = "exit $code" }
         } else {
             Stop-ProcessTree -ProcessId $proc.Id
+            try { $proc.WaitForExit(5000) | Out-Null } catch { }
+            $timedOut = $true
             $code = -1
             $status = "TIMED OUT after ${CheckTimeoutSeconds}s"
         }
-        $text = [string](Get-Content -Encoding UTF8 -Raw -Path $tmpOut -ErrorAction SilentlyContinue) + "`n" + [string](Get-Content -Encoding UTF8 -Raw -Path $tmpErr -ErrorAction SilentlyContinue)
+        $watch.Stop()
+        if ($MergeStreams) {
+            $outText = ""
+            try { $outText = [System.IO.File]::ReadAllText($tmpOut, [Console]::OutputEncoding) } catch { $outText = "" }
+        } else {
+            $outText = [string](Get-Content -Encoding UTF8 -Raw -Path $tmpOut -ErrorAction SilentlyContinue)
+        }
+        $errText = [string](Get-Content -Encoding UTF8 -Raw -Path $tmpErr -ErrorAction SilentlyContinue)
+        # RawOutput is for the caller to parse (the suite's Results line and failing names,
+        # as v3.19.0 read them); it is never shown, stored or put in a prompt. Everything
+        # that leaves this function otherwise is redacted.
+        $rawText = $outText + "`n" + $errText
+        $stdout = Hide-CredentialText -Text $outText
+        $stderr = Hide-CredentialText -Text $errText
+        $text = $stdout.Text + "`n" + $stderr.Text
         $tail = ((@($text -split "`r?`n" | Where-Object { $_.Trim() -ne "" } | Select-Object -Last 6)) -join " | ") -replace '\s+', ' '
         if ($tail.Length -gt 600) { $tail = $tail.Substring($tail.Length - 600) }
-        return @{ ExitCode = $code; Status = $status; Tail = $tail }
+        # Cutting can start the tail inside a value whose first character the look-behind
+        # hid, so the cut tail is redacted again.
+        $tailCheck = Hide-CredentialText -Text $tail
+        $tail = $tailCheck.Text
+        return @{ ExitCode = $code; Status = $status; Tail = $tail; TimedOut = $timedOut; Started = $true; Seconds = [math]::Round($watch.Elapsed.TotalSeconds, 1); Output = $text; RawOutput = $rawText; Redacted = ($stdout.Count + $stderr.Count + $tailCheck.Count) }
     } catch {
-        return @{ ExitCode = -1; Status = "could not start: $($_.Exception.Message)"; Tail = "" }
+        $watch.Stop()
+        return @{ ExitCode = -1; Status = "could not start: $($_.Exception.Message)"; StartError = [string]$_.Exception.Message; Tail = ""; TimedOut = $false; Started = $false; Seconds = [math]::Round($watch.Elapsed.TotalSeconds, 1); Output = ""; RawOutput = ""; Redacted = 0 }
     } finally {
         Remove-Item $tmpOut, $tmpErr -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# The commit the record is bound to, or "none" in a repository without one.
+function Get-VerifyHead {
+    try {
+        $head = (& git rev-parse --verify -q HEAD 2>$null | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and $head -match '^[0-9a-f]{40,64}$') { return $head }
+    } catch { }
+    return "none"
+}
+
+# True when this project is a subfolder of its git repository. git status names paths from
+# the repository's top level, so a record written here would bind every file under a path
+# that does not exist from this folder (all MISSING) and never go stale. No record is written
+# then, and the Verifier line says why. The prefix is asked of git rather than two paths
+# compared: junctions, subst drives and letter case give one folder several spellings.
+function Test-VerifyProjectIsSubfolder {
+    try {
+        $prefix = (& git rev-parse --show-prefix 2>$null | Out-String).Trim()
+        return (($LASTEXITCODE -eq 0) -and ($prefix -ne ""))
+    } catch { }
+    return $false
+}
+
+# The tree the record is bound to: every path git status shows, with the local coordination
+# files excluded by the same function the commit plan uses, each with its SHA-256 (MISSING
+# for a deleted file). Ok is false when git status cannot be read.
+function Get-VerifyTreeSnapshot {
+    $result = @{ Ok = $false; Files = @() }
+    $tree = Get-GitChangedFilesForRelease
+    if (-not $tree.Ok) { return $result }
+    $files = [System.Collections.Generic.List[object]]::new()
+    foreach ($p in @($tree.Files | Sort-Object -Unique)) {
+        if ([string]::IsNullOrEmpty([string]$p)) { continue }
+        $files.Add([ordered]@{ path = [string]$p; sha256 = (Get-ReviewFileHash -RelativePath $p) })
+    }
+    $result.Ok = $true
+    $result.Files = $files.ToArray()
+    return $result
+}
+
+# The record is ASCII: every character above 127 is written as a JSON \u escape, so the
+# value is kept exactly and the file reads the same under any code page.
+function ConvertTo-AsciiJson {
+    param([string]$Json)
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in $Json.ToCharArray()) {
+        if ([int]$ch -gt 127) { [void]$sb.AppendFormat('\u{0:x4}', [int]$ch) } else { [void]$sb.Append($ch) }
+    }
+    return $sb.ToString()
+}
+
+# Removes the record. Returns whether it is gone. Only a file is removed: a folder by that
+# name is left alone (and reported by the caller), never deleted with what it holds.
+function Remove-VerifyRecord {
+    $path = Join-Path (Get-Location) $VerifyRecordName
+    if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+    return (-not (Test-Path -LiteralPath $path))
+}
+
+# Written in one call, UTF-8 without a BOM. A torn write is caught by the strict reader
+# (Get-VerifyRecordStatus) as unreadable, so no temp file is needed in the project.
+function Write-VerifyRecord {
+    param($Record)
+    $path = Join-Path (Get-Location) $VerifyRecordName
+    try {
+        $json = ConvertTo-AsciiJson -Json ($Record | ConvertTo-Json -Depth 6 -Compress)
+        [System.IO.File]::WriteAllText($path, $json + "`n", (New-Object System.Text.UTF8Encoding($false)))
+        return $true
+    } catch {
+        Write-Host "WARNING: the Verifier could not write $($VerifyRecordName): $($_.Exception.Message)"
+        return $false
+    }
+}
+
+# The shared runner. Returns Ok = $false only when HANDOFF_VERIFY_SKIP is invalid (nothing
+# runs then). Result is pass, fail or none; Summary is the text the Reviewer's prompt gets;
+# PromptHashes are the hashes of -PromptFiles taken AFTER the checks, which is where
+# review-run took them before v3.20.0. RecordState is written, nogit, subfolder, notask or
+# failed; only failed means a record should have been written and was not.
+function Invoke-Verifier {
+    param([string]$WrittenBy, [string[]]$CheckNames = $VerifierCheckOrder, [string[]]$PromptFiles = @(), [int]$NpmTimeoutSeconds = 600, [int]$SuiteTimeoutSeconds = 0, [string]$Purpose = "verification")
+    $result = @{ Ok = $true; Error = ""; Result = "none"; Summary = ""; Reason = ""; PromptHashes = @(); RecordState = "failed" }
+
+    # A crashed run must leave no record, so the old one goes before anything runs.
+    if (-not (Remove-VerifyRecord)) {
+        Write-Host "WARNING: the previous $VerifyRecordName could not be removed; it does not describe this run."
+    }
+    $skip = Get-VerifySkipSetting
+    if (-not $skip.Ok) {
+        $result.Ok = $false
+        $result.Error = $skip.Error
+        $result.Summary = "NOT RUN - $($skip.Error) Treat readiness as unverified and return BLOCKED."
+        return $result
+    }
+
+    # The tree the checks run against, hashed BEFORE they run. A check that rewrites a file
+    # in it then leaves a record that is stale at once, never one that claims the checks
+    # passed on bytes they did not see.
+    $before = Get-VerifyTreeSnapshot
+    $head = Get-VerifyHead
+    $subfolder = Test-VerifyProjectIsSubfolder
+    $plan = Get-VerifierPlan -Names $CheckNames
+    $checks = [System.Collections.Generic.List[object]]::new()
+    $skipped = [System.Collections.Generic.List[string]]::new()
+    $treeChanged = [System.Collections.Generic.List[string]]::new()
+    $redactedCount = 0
+    $outcome = "none"
+    $reason = ""
+    $summary = ""
+
+    if ($plan.Kind -eq "none" -or $plan.Kind -eq "unavailable") {
+        $reason = $plan.Reason
+        $summary = $plan.Summary
+        Write-Host "Verifier: no check was run - $reason."
+    } else {
+        $discovered = @($plan.Checks | ForEach-Object { $_.Name })
+        foreach ($name in $skip.Names) {
+            if ($discovered -notcontains $name) { Write-Host "Verifier: HANDOFF_VERIFY_SKIP names '$name', which this run does not include; nothing was skipped for it." }
+        }
+        $toRun = @()
+        foreach ($check in $plan.Checks) {
+            if ($skip.Names -contains $check.Name) {
+                $skipped.Add($check.Name)
+                Write-Host "Verifier: SKIPPED $($check.Command) - named in HANDOFF_VERIFY_SKIP by the operator, so it was not run."
+            } else {
+                $toRun += $check
+            }
+        }
+        if ($toRun.Count -eq 0) {
+            $reason = "every check was skipped by the operator (HANDOFF_VERIFY_SKIP: $($skipped -join ', '))"
+            $summary = "NOT RUN - every project check (" + ((@($plan.Checks | ForEach-Object { $_.Command })) -join ', ') + ") was skipped by the operator through HANDOFF_VERIFY_SKIP. Treat readiness as unverified and return BLOCKED."
+            Write-Host "Verifier: no check was run - $reason."
+        } else {
+            $results = @()
+            $allPassed = $true
+            foreach ($check in $toRun) {
+                if ($plan.Kind -eq "suite") {
+                    $ceiling = if ($SuiteTimeoutSeconds -gt 0) { "timeout ${SuiteTimeoutSeconds}s" } else { "no timeout" }
+                    Write-Host "Running the protocol suite for $Purpose (outside the sandbox, $ceiling)..."
+                    $suiteRun = Invoke-ProjectCheck -FilePath "powershell.exe" -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $VerifySuiteRelativePath) -CheckTimeoutSeconds $SuiteTimeoutSeconds -MergeStreams
+                    $suiteExit = $suiteRun.ExitCode
+                    # The Results line and the failing names come from standard output and
+                    # standard error together, in the order written: v3.19.0's rule. They are
+                    # found in the raw text, as v3.19.0 found them, so redaction cannot hide
+                    # or invent one; only the strings that go into the summary are redacted.
+                    # A line ends at CR LF, at a lone LF or at a lone CR (a progress line), which
+                    # is where the capture of a native command ended lines in v3.19.0.
+                    $output = @($suiteRun.RawOutput -split '\r\n|\r|\n')
+                    $resultLine = @($output | Select-String -Pattern '^\s*Results:\s+\d+\s+passed,\s+\d+\s+failed' | Select-Object -Last 1)
+                    $checkStatus = "fail"
+                    if ($suiteRun.TimedOut) {
+                        $checkStatus = "timeout"
+                        $summary = "NOT RUN - the protocol suite $($suiteRun.Status) and was stopped. Treat readiness as unverified and return BLOCKED."
+                    } elseif (-not $suiteRun.Started) {
+                        $checkStatus = "error"
+                        $summary = "NOT RUN - the suite could not be executed: $($suiteRun.StartError). Treat readiness as unverified and return BLOCKED."
+                    } elseif ($resultLine.Count -eq 0) {
+                        $summary = "INCONCLUSIVE - the suite produced no Results line (exit code $suiteExit). Treat readiness as unverified and return BLOCKED."
+                    } else {
+                        $rawLine = $resultLine[0].ToString().Trim()
+                        $line = (Hide-CredentialText -Text $rawLine).Text
+                        $failedNames = @($output | Select-String -Pattern '^\s+-\s+' | ForEach-Object { (Hide-CredentialText -Text ($_.ToString().Trim())).Text })
+                        # The printed Results line is a claim by the suite about itself. The
+                        # process exit code is the independent signal: a run that crashes after
+                        # printing, or fails in a way the counter never sees, still exits
+                        # nonzero. Requiring BOTH keeps the evidence fail-closed - trusting the
+                        # printed line alone would report success for an unsuccessful run.
+                        if (($rawLine -match 'Results:\s+(\d+)\s+passed,\s+0\s+failed') -and ($suiteExit -eq 0)) {
+                            $checkStatus = "pass"
+                            $summary = "$line (run by handoff.ps1; suite exit code 0)."
+                        } elseif ($rawLine -match 'Results:\s+(\d+)\s+passed,\s+0\s+failed') {
+                            $summary = "INCONSISTENT - the suite printed '$line' but exited with code $suiteExit. A nonzero exit means the run did not succeed regardless of the printed counters. Treat readiness as unverified and return BLOCKED."
+                        } else {
+                            $summary = "$line (run by handoff.ps1; suite exit code $suiteExit). Failing checks: " + ([string]::Join(" | ", $failedNames))
+                        }
+                    }
+                    $run = $suiteRun
+                } else {
+                    Write-Host "Running the project's '$($check.Name)' script for $Purpose (outside the sandbox, timeout ${NpmTimeoutSeconds}s)..."
+                    $run = Invoke-ProjectCheck -FilePath $plan.NpmPath -ArgumentList @('run', $check.Name) -CheckTimeoutSeconds $NpmTimeoutSeconds
+                    if ($run.TimedOut) { $checkStatus = "timeout" }
+                    elseif (-not $run.Started) { $checkStatus = "error" }
+                    elseif ($run.ExitCode -eq 0) { $checkStatus = "pass" }
+                    else { $checkStatus = "fail" }
+                    if ($checkStatus -ne "pass") { $results += "$($check.Command) -> $($run.Status) (last output: $($run.Tail))" }
+                    else { $results += "$($check.Command) -> $($run.Status)" }
+                }
+                if ($checkStatus -ne "pass") { $allPassed = $false }
+                $redactedCount += [int]$run.Redacted
+                Write-Host "  $($check.Command) -> $($run.Status) ($($run.Seconds)s)"
+                $checks.Add([ordered]@{ name = [string]$check.Name; command = [string]$check.Command; exit = [int]$run.ExitCode; status = $checkStatus; seconds = $run.Seconds; tail = [string]$run.Tail })
+            }
+            $outcome = if ($allPassed) { "pass" } else { "fail" }
+            if ($plan.Kind -eq "npm") {
+                $verdictText = if ($allPassed) { "All project checks passed." } else { "At least one project check failed or did not finish, so return BLOCKED." }
+                if ($allPassed -and $skipped.Count -gt 0) { $verdictText = "All project checks that ran passed." }
+                $skippedText = ""
+                if ($skipped.Count -gt 0) {
+                    $skippedText = " Skipped by the operator through HANDOFF_VERIFY_SKIP, so not run and not evidence of anything: " + ((@($skipped | ForEach-Object { "npm run $_" })) -join ', ') + "."
+                }
+                $summary = "PROJECT CHECKS (run by handoff.ps1; this repository has no protocol suite): " + ($results -join "; ") + ". " + $verdictText + $skippedText +
+                    " These are the project's own scripts: if package.json or a check's configuration is among the files under review, the change defines its own evidence, so verify it rather than trust it. Lint is not run."
+            }
+        }
+    }
+    if ($redactedCount -gt 0) {
+        Write-Host "WARNING: the checks printed $redactedCount credential-shaped value(s). They were replaced with <REDACTED:...> before the output was shown, stored or put in a prompt. Treat the credential as exposed."
+    }
+
+    $after = Get-VerifyTreeSnapshot
+    if ($before.Ok -and $after.Ok) {
+        $beforePaths = @($before.Files | ForEach-Object { $_.path })
+        foreach ($entry in $after.Files) { if ($beforePaths -cnotcontains $entry.path) { $treeChanged.Add($entry.path) } }
+        if ($treeChanged.Count -gt 0) {
+            Write-Host "WARNING: the checks left files behind that Git does not ignore: $([string]::Join(', ', $treeChanged)). The result is still decided by exit codes only, and the record is stale at once. Remove them or ignore them."
+        }
+        $rewritten = @($before.Files | Where-Object { (Get-ReviewFileHash -RelativePath $_.path) -cne $_.sha256 } | ForEach-Object { $_.path })
+        if ($rewritten.Count -gt 0) {
+            Write-Host "WARNING: a check changed a file in the verified tree: $([string]::Join(', ', $rewritten)). The record holds the bytes from before the checks, so it is stale at once."
+        }
+    }
+
+    # v3.4.1 order, kept: the hashes the Reviewer is told to recompute are taken after the
+    # checks ran.
+    $promptHashes = [System.Collections.Generic.List[object]]::new()
+    foreach ($f in @($PromptFiles)) { $promptHashes.Add([ordered]@{ path = [string]$f; sha256 = (Get-ReviewFileHash -RelativePath $f) }) }
+    $result.PromptHashes = $promptHashes
+    $result.Result = $outcome
+    $result.Reason = $reason
+    $result.Summary = $summary
+    Write-Host "  $summary"
+
+    if (-not $before.Ok) {
+        Write-Host "WARNING: git status could not be read, so the tree the checks ran against is unknown and no $VerifyRecordName was written."
+        $result.RecordState = "nogit"
+        return $result
+    }
+    if ($subfolder) {
+        Write-Host "Verifier: no $VerifyRecordName was written - this project is not the top-level folder of its git repository, and git status names files from the top, so the record could not be bound to them."
+        $result.RecordState = "subfolder"
+        return $result
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$CurrentTask)) {
+        Write-Host "Verifier: no $VerifyRecordName was written - AI_HANDOFF.md names no Current Task, and a record is bound to one."
+        $result.RecordState = "notask"
+        return $result
+    }
+    $boundPaths = @($before.Files | ForEach-Object { $_.path })
+    $selfDefined = @($VerifySelfDefiningFiles | Where-Object { $boundPaths -ccontains $_ }).Count -gt 0
+    $record = [ordered]@{
+        handoffVerification = 1
+        writtenBy = $WrittenBy
+        task = [string]$CurrentTask
+        head = $head
+        result = $outcome
+        reason = $reason
+        checks = @($checks)
+        skipped = @($skipped)
+        skipRequested = @($skip.Names)
+        files = @($before.Files)
+        treeChanged = @($treeChanged)
+        selfDefined = $selfDefined
+        redacted = $redactedCount
+        writtenUtc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+    if (Write-VerifyRecord -Record $record) { $result.RecordState = "written" }
+    return $result
+}
+
+# Strict shape of a record. Anything that does not match exactly is unreadable: the record
+# is trusted for nothing it does not prove, and later gates will rest on this reader.
+function Test-VerifyRecordShape {
+    param($Record)
+    $knownChecks = @("typecheck", "test", "build", "protocol-tests")
+    function Test-IsInteger { param($Value) return (($Value -is [int]) -or ($Value -is [long])) }
+    function Test-IsStringArray { param($Value) if ($Value -isnot [array]) { return $false }; foreach ($v in $Value) { if ($v -isnot [string]) { return $false } }; return $true }
+    if ($null -eq $Record -or $Record -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+    $props = @($Record.PSObject.Properties | ForEach-Object { $_.Name })
+    $required = @("handoffVerification", "writtenBy", "task", "head", "result", "reason", "checks", "skipped", "skipRequested", "files", "treeChanged", "selfDefined", "redacted", "writtenUtc")
+    foreach ($name in $required) { if ($props -cnotcontains $name) { return $false } }
+    if (-not (Test-IsInteger $Record.handoffVerification) -or $Record.handoffVerification -ne 1) { return $false }
+    if ($Record.writtenBy -isnot [string] -or (@("handoff.ps1 verify", "handoff.ps1 review-run") -cnotcontains $Record.writtenBy)) { return $false }
+    $utc = $Record.writtenUtc
+    if ($utc -is [string]) {
+        $parsed = [datetime]::MinValue
+        if (-not [datetime]::TryParseExact($utc, "yyyy-MM-ddTHH:mm:ssZ", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AdjustToUniversal, [ref]$parsed)) { return $false }
+    } elseif ($utc -isnot [datetime]) { return $false }
+    if ($Record.task -isnot [string] -or [string]::IsNullOrWhiteSpace($Record.task)) { return $false }
+    if ($Record.head -isnot [string] -or ($Record.head -cne "none" -and $Record.head -cnotmatch '^[0-9a-f]{40,64}$')) { return $false }
+    if ($Record.result -isnot [string] -or (@("pass", "fail", "none") -cnotcontains $Record.result)) { return $false }
+    if ($Record.reason -isnot [string]) { return $false }
+    if ($Record.selfDefined -isnot [bool]) { return $false }
+    if (-not (Test-IsInteger $Record.redacted) -or $Record.redacted -lt 0) { return $false }
+    foreach ($listName in @("skipped", "skipRequested")) {
+        $list = $Record.$listName
+        if (-not (Test-IsStringArray $list)) { return $false }
+        foreach ($n in $list) { if ($VerifierCheckOrder -cnotcontains $n) { return $false } }
+    }
+    if (-not (Test-IsStringArray $Record.treeChanged)) { return $false }
+    if ($Record.files -isnot [array]) { return $false }
+    foreach ($f in $Record.files) {
+        if ($f -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+        if ($f.path -isnot [string] -or [string]::IsNullOrEmpty($f.path)) { return $false }
+        if ($f.sha256 -isnot [string] -or ($f.sha256 -cnotmatch '^([0-9a-f]{64}|MISSING|UNREADABLE)$')) { return $false }
+    }
+    if ($Record.checks -isnot [array]) { return $false }
+    $anyFailed = $false
+    foreach ($c in $Record.checks) {
+        if ($c -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+        if ($c.name -isnot [string] -or ($knownChecks -cnotcontains $c.name)) { return $false }
+        if ($c.command -isnot [string] -or [string]::IsNullOrWhiteSpace($c.command)) { return $false }
+        if (-not (Test-IsInteger $c.exit)) { return $false }
+        if ($c.status -isnot [string] -or (@("pass", "fail", "timeout", "error") -cnotcontains $c.status)) { return $false }
+        if ($c.status -ceq "pass" -and $c.exit -ne 0) { return $false }
+        $secondsOk = ($c.seconds -is [int]) -or ($c.seconds -is [long]) -or ($c.seconds -is [decimal]) -or ($c.seconds -is [double])
+        if (-not $secondsOk -or $c.seconds -lt 0) { return $false }
+        if ($c.tail -isnot [string]) { return $false }
+        if ($c.exit -ne 0 -or $c.status -cne "pass") { $anyFailed = $true }
+    }
+    # The stored result must be the one the checks give: a failure anywhere is fail, a
+    # pass needs at least one check, and no check is none.
+    $recomputed = if (@($Record.checks).Count -eq 0) { "none" } elseif ($anyFailed) { "fail" } else { "pass" }
+    return ($recomputed -ceq $Record.result)
+}
+
+# Classifies the record against the current state. pass, fail and none only when the task,
+# HEAD, the tree's file set and every file hash still match; stale when anything differs;
+# missing or unreadable otherwise. It reads; it never decides anything.
+function Get-VerifyRecordStatus {
+    $status = @{ Status = "missing"; Record = $null; Reason = "" }
+    # In a subfolder of a repository no record can be bound, so none is trusted either.
+    if (Test-VerifyProjectIsSubfolder) { $status.Status = "subfolder"; return $status }
+    $path = Join-Path (Get-Location) $VerifyRecordName
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $status }
+    $record = $null
+    try {
+        $record = [System.IO.File]::ReadAllText($path) | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        $status.Status = "unreadable"
+        return $status
+    }
+    if (-not (Test-VerifyRecordShape -Record $record)) {
+        $status.Status = "unreadable"
+        return $status
+    }
+    $status.Record = $record
+    $reasons = [System.Collections.Generic.List[string]]::new()
+    $now = Get-VerifyTreeSnapshot
+    if (-not $now.Ok) {
+        $reasons.Add("the working tree could not be read")
+    } else {
+        $recorded = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+        foreach ($entry in @($record.files)) { $recorded[[string]$entry.path] = [string]$entry.sha256 }
+        $nowPaths = @($now.Files | ForEach-Object { $_.path })
+        if (-not (Test-SameFileSet -Expected $nowPaths -Actual @($recorded.Keys))) {
+            $reasons.Add("the set of changed files changed")
+        } else {
+            foreach ($entry in $now.Files) {
+                $was = $recorded[[string]$entry.path]
+                if ($was -ceq "UNREADABLE" -or $was -cne $entry.sha256) { $reasons.Add("files changed"); break }
+            }
+        }
+    }
+    if ([string]$record.task -cne [string]$CurrentTask) { $reasons.Add("the task changed") }
+    if ([string]$record.head -cne (Get-VerifyHead)) { $reasons.Add("a commit was made") }
+    if ($reasons.Count -gt 0) {
+        $status.Status = "stale"
+        $status.Reason = [string]::Join(", ", $reasons)
+        return $status
+    }
+    $status.Status = [string]$record.result
+    return $status
+}
+
+# The one display line. It never changes an exit code and never blocks.
+function Get-VerifierLine {
+    param([hashtable]$VerifyStatus = $null)
+    if ($null -eq $VerifyStatus) { $VerifyStatus = Get-VerifyRecordStatus }
+    $unreadable = "Verifier: UNREADABLE - $VerifyRecordName is not a valid Verifier record. Run: handoff.ps1 verify"
+    $record = $VerifyStatus.Record
+    switch ($VerifyStatus.Status) {
+        "missing" { return "Verifier: NOT RUN - run: handoff.ps1 verify" }
+        "subfolder" { return "Verifier: NO RECORD - this project is not the top-level folder of its git repository, so no $VerifyRecordName is written or read here." }
+        "stale"   { return "Verifier: STALE - $($VerifyStatus.Reason) since the last verification. Run: handoff.ps1 verify" }
+        "unreadable" { return $unreadable }
+    }
+    if ($null -eq $record) { return $unreadable }
+    $selfNote = ""
+    if ($record.selfDefined) { $selfNote = " - this task changes its own checks" }
+    $skippedNote = ""
+    $skippedNames = @($record.skipped)
+    if ($skippedNames.Count -gt 0) { $skippedNote = ", " + ($skippedNames -join ", ") + " skipped by the operator" }
+    $utc = $record.writtenUtc
+    if ($utc -is [datetime]) { $utc = $utc.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", [System.Globalization.CultureInfo]::InvariantCulture) }
+    switch ($VerifyStatus.Status) {
+        "none" {
+            $why = [string]$record.reason
+            if ([string]::IsNullOrWhiteSpace($why)) { $why = "no check was run" }
+            return "Verifier: NO CHECKS - $why$selfNote"
+        }
+        "fail" {
+            $failed = @(@($record.checks) | Where-Object { [string]$_.status -cne "pass" -or $_.exit -ne 0 } | Select-Object -First 1)
+            $detail = switch ([string]$failed[0].status) {
+                "timeout" { "TIMED OUT" }
+                "error"   { "could not start" }
+                default   { if ($failed[0].exit -ne 0) { "exit $($failed[0].exit)" } else { "failed (exit 0)" } }
+            }
+            return "Verifier: FAIL$skippedNote - $($failed[0].command) -> $detail$selfNote"
+        }
+        "pass" {
+            $names = (@(@($record.checks) | ForEach-Object { [string]$_.name })) -join ", "
+            return "Verifier: PASS$skippedNote - $names (same tree, $utc)$selfNote"
+        }
+    }
+    return $unreadable
+}
+
+# Printed only where there is work to verify. Display only: a failure to read is shown, not
+# raised.
+function Write-VerifierStatusLine {
+    if (@("READY_FOR_REVIEW", "REVIEW_DONE", "IMPLEMENTED") -notcontains $State) { return }
+    $line = "Verifier: UNREADABLE - $VerifyRecordName is not a valid Verifier record. Run: handoff.ps1 verify"
+    try { $line = Get-VerifierLine } catch { }
+    Write-Host $line
+}
+
+# After an automated Implementer turn: whatever the record holds, it does not describe the
+# files that turn just changed, and the Implementer could have written it. Only verify and
+# review-run write the next one. This holds for a turn that ends through the harness; a
+# harness killed mid-turn never reaches this line.
+function Clear-VerifyRecordAfterImplementerTurn {
+    param([string]$CommandLabel)
+    if (-not (Remove-VerifyRecord)) {
+        Write-Host "WARNING: ${CommandLabel}: $VerifyRecordName could not be removed after the Implementer turn. Delete it by hand: it does not describe the files this turn changed."
+    }
+}
+
+# True when this process is the one a verify started for its checks: the variable names the
+# starter and the starter is this process's real parent. When the parent cannot be read the
+# variable is trusted, so a verify can never start another one in a loop.
+function Test-VerifyDedicatedProcess {
+    $claimed = 0
+    if (-not [int]::TryParse([string]$VerifyParentClaim, [ref]$claimed)) { return $false }
+    $parentId = $null
+    try { $parentId = (Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $PID" -Property ParentProcessId -ErrorAction Stop).ParentProcessId } catch { return $true }
+    if ($null -eq $parentId) { return $true }
+    return ([int]$parentId -eq $claimed)
+}
+
+# Typed in a person's own PowerShell window, the script runs inside that shell, so a run
+# marker naming this process would name the terminal and stop would close it. verify
+# therefore runs again as a dedicated child: the same host and script, the same console, no
+# new window. This process waits for it, prints nothing of its own, writes no marker and
+# exits with the child's exit code. A background run is already a dedicated process.
+function Invoke-VerifyInOwnProcess {
+    $hostExe = $null
+    try { $hostExe = (Get-Process -Id $PID).Path } catch { }
+    # Only a console PowerShell runs a script given with -File. From the ISE, or any other
+    # program that hosts PowerShell, the same command line would open that program again and
+    # run nothing, so the console host of this PowerShell version runs the child instead.
+    $hostName = ""
+    if (-not [string]::IsNullOrWhiteSpace($hostExe)) { $hostName = [System.IO.Path]::GetFileNameWithoutExtension($hostExe) }
+    if (@("powershell", "pwsh") -notcontains $hostName) {
+        $consoleName = if ($PSVersionTable.PSEdition -eq "Core") { "pwsh" } else { "powershell" }
+        $hostExe = Join-Path $PSHOME $consoleName
+        if (Test-Path -LiteralPath ($hostExe + ".exe") -PathType Leaf) { $hostExe = $hostExe + ".exe" }
+    }
+    $childArgs = '-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" verify'
+    if ($ScriptBoundParameters.ContainsKey('TimeoutSeconds')) { $childArgs += " -TimeoutSeconds:$TimeoutSeconds" }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $hostExe
+    $psi.Arguments = $childArgs
+    $psi.WorkingDirectory = (Get-Location).ProviderPath
+    $psi.UseShellExecute = $false
+    $child = $null
+    try {
+        [System.Environment]::SetEnvironmentVariable($VerifyParentVariable, [string]$PID, "Process")
+        try { $child = [System.Diagnostics.Process]::Start($psi) } finally { [System.Environment]::SetEnvironmentVariable($VerifyParentVariable, $null, "Process") }
+    } catch {
+        Write-Host ""
+        Write-Host "verify: not started - its own process could not be started: $($_.Exception.Message)"
+        Write-Host "No check was run."
+        Write-Host ""
+        exit 3
+    }
+    $null = $child.Handle
+    $child.WaitForExit()
+    exit $child.ExitCode
+}
+
+# handoff.ps1 verify: exit 0 = every check passed, 1 = a check failed or timed out (or
+# -TimeoutSeconds or HANDOFF_VERIFY_SKIP was refused), 3 = no check to run or the runner is
+# unavailable, 5 = the checks ran but the record could not be written.
+function Invoke-Verify {
+    if (-not ($isTheBackgroundRun -eq $true) -and -not (Test-VerifyDedicatedProcess)) { Invoke-VerifyInOwnProcess }
+    $explicitTimeout = $ScriptBoundParameters.ContainsKey('TimeoutSeconds')
+    if ($explicitTimeout -and $TimeoutSeconds -lt 1) {
+        Write-Host ""
+        Write-Host "verify: blocked."
+        Write-Host "Reason: -TimeoutSeconds must be at least 1 (got: $TimeoutSeconds)."
+        Write-Host "No check was run."
+        Write-Host ""
+        exit 1
+    }
+    # A turn running in another terminal holds the read-only boundary of its own snapshot;
+    # a record rewritten under it would read as that turn's edit.
+    $otherRun = Get-RunMarkerState
+    if ($otherRun.Alive -and $otherRun.ProcessId -ne $PID) {
+        Write-Host ""
+        Write-Host "verify: not started - a turn is running now: $($otherRun.Kind), process $($otherRun.ProcessId)."
+        Write-Host "Wait for it to finish or stop it ('handoff.ps1 stop'), then run verify again. No check was run."
+        Write-Host ""
+        exit 1
+    }
+    $npmTimeout = 600
+    $suiteTimeout = 0
+    if ($explicitTimeout) { $npmTimeout = $TimeoutSeconds; $suiteTimeout = $TimeoutSeconds }
+    Write-Host ""
+    Write-Host "Verifier"
+    Write-Host "Task:         $CurrentTask"
+    Write-Host "Bound to:     HEAD and every file git status shows (local coordination files excluded)"
+    Write-Host ""
+    # Visible to the other commands' "a turn is running" guards and to stop, like a turn.
+    Write-RunMarker -ProcessId $PID -Kind $VerifyRunMarkerKind -Budget 0 -Timeout $suiteTimeout
+    try {
+        $verification = Invoke-Verifier -WrittenBy "handoff.ps1 verify" -CheckNames $VerifierCheckOrder -NpmTimeoutSeconds $npmTimeout -SuiteTimeoutSeconds $suiteTimeout
+    } finally {
+        # Only its own marker: a turn started meanwhile in another terminal keeps its own.
+        $endMarker = Get-RunMarkerState
+        if ($endMarker.Present -and $endMarker.ProcessId -eq $PID) { Clear-RunMarker }
+    }
+    if (-not $verification.Ok) {
+        Write-Host ""
+        Write-Host "verify: blocked."
+        Write-Host "Reason: $($verification.Error)"
+        Write-Host "No check was run and no record was written."
+        Write-Host ""
+        exit 1
+    }
+    Write-Host ""
+    if ($verification.RecordState -eq "written") {
+        $line = "Verifier: UNREADABLE - $VerifyRecordName is not a valid Verifier record. Run: handoff.ps1 verify"
+        try { $line = Get-VerifierLine } catch { }
+        Write-Host $line
+        Write-Host "Record:       $VerifyRecordName (local, gitignored). It reports; in this version nothing blocks on it."
+    } elseif ($verification.RecordState -eq "failed") {
+        Write-Host "verify: the checks ran (result: $($verification.Result)), but $VerifyRecordName could not be written."
+        Write-Host "Nothing records this run. Fix the file or folder named above and run verify again."
+        Write-Host ""
+        exit 5
+    } elseif ($verification.RecordState -eq "subfolder") {
+        Write-Host "verify: result $($verification.Result); no record was written because this project is not the top-level folder of its git repository."
+    } elseif ($verification.RecordState -eq "notask") {
+        Write-Host "verify: result $($verification.Result); no record was written because AI_HANDOFF.md names no Current Task."
+    } else {
+        Write-Host "verify: result $($verification.Result); no record was written because git status could not be read."
+    }
+    Write-Host ""
+    switch ($verification.Result) {
+        "pass" { exit 0 }
+        "fail" { exit 1 }
+        default { exit 3 }
     }
 }
 
 function Get-ReviewTestEvidence {
     param([string[]]$Files, [switch]$PlanReview)
 
-    $suite = Join-Path (Get-Location) "scripts/protocol-tests.ps1"
     $summary = ""
+    $fileHashes = [System.Collections.Generic.List[object]]::new()
     if ($PlanReview) {
         # v3.10.1: a plan has no code to test. Running a suite here only cost time, and in a
         # repository without the protocol suite it made every plan review return BLOCKED.
+        # v3.20.0: a plan review runs nothing and leaves VERIFY_LAST.json alone.
         $summary = "PLAN REVIEW - there is no implementation yet, so no test suite or project check was run. The hash below binds the plan text under review."
-    } elseif (-not (Test-Path -LiteralPath $suite)) {
-        $summary = Get-ProjectCheckEvidence
+        foreach ($f in $Files) { $fileHashes.Add([ordered]@{ path = [string]$f; sha256 = (Get-ReviewFileHash -RelativePath $f) }) }
     } else {
-        try {
-            Write-Host "Running the protocol suite for review evidence (outside the sandbox)..."
-            $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $suite 2>&1
-            $suiteExit = $LASTEXITCODE
-            $resultLine = @($output | Select-String -Pattern '^\s*Results:\s+\d+\s+passed,\s+\d+\s+failed' | Select-Object -Last 1)
-            if ($resultLine.Count -eq 0) {
-                $summary = "INCONCLUSIVE - the suite produced no Results line (exit code $suiteExit). Treat readiness as unverified and return BLOCKED."
-            } else {
-                $line = $resultLine[0].ToString().Trim()
-                $failedNames = @($output | Select-String -Pattern '^\s+-\s+' | ForEach-Object { $_.ToString().Trim() })
-                # The printed Results line is a claim by the suite about itself. The
-                # process exit code is the independent signal: a run that crashes after
-                # printing, or fails in a way the counter never sees, still exits
-                # nonzero. Requiring BOTH keeps the evidence fail-closed - trusting the
-                # printed line alone would report success for an unsuccessful run.
-                if (($line -match 'Results:\s+(\d+)\s+passed,\s+0\s+failed') -and ($suiteExit -eq 0)) {
-                    $summary = "$line (run by handoff.ps1; suite exit code 0)."
-                } elseif ($line -match 'Results:\s+(\d+)\s+passed,\s+0\s+failed') {
-                    $summary = "INCONSISTENT - the suite printed '$line' but exited with code $suiteExit. A nonzero exit means the run did not succeed regardless of the printed counters. Treat readiness as unverified and return BLOCKED."
-                } else {
-                    $summary = "$line (run by handoff.ps1; suite exit code $suiteExit). Failing checks: " + ([string]::Join(" | ", $failedNames))
-                }
-            }
-            Write-Host "  $summary"
-        } catch {
-            $summary = "NOT RUN - the suite could not be executed: $($_.Exception.Message). Treat readiness as unverified and return BLOCKED."
-        }
+        # v3.20.0: the Verifier's own runner, with the checks review-run always ran
+        # (typecheck and test; build belongs to verify), which also writes VERIFY_LAST.json.
+        # This runs before the Reviewer turn starts, so the read-only boundary snapshot
+        # already holds the record: a Reviewer that rewrites it is caught like one that
+        # edits the code. The hashes in the prompt are taken after the checks, as before.
+        $verification = Invoke-Verifier -WrittenBy "handoff.ps1 review-run" -CheckNames $ReviewCheckOrder -PromptFiles $Files -Purpose "review evidence"
+        $summary = $verification.Summary
+        foreach ($entry in @($verification.PromptHashes)) { $fileHashes.Add($entry) }
     }
 
-    $pairs = [System.Collections.Generic.List[string]]::new()
     # v3.17.0: the same hashes, kept structured, so a single-vendor review can be bound to
     # the exact bytes the Reviewer was told to verify.
-    $fileHashes = [System.Collections.Generic.List[object]]::new()
-    foreach ($f in $Files) {
-        $h = Get-ReviewFileHash -RelativePath $f
-        $pairs.Add("$f = $h")
-        $fileHashes.Add([ordered]@{ path = [string]$f; sha256 = $h })
-    }
+    $pairs = [System.Collections.Generic.List[string]]::new()
+    foreach ($entry in $fileHashes) { $pairs.Add("$($entry.path) = $($entry.sha256)") }
 
     return @{ Summary = $summary; Hashes = [string]::Join(" ; ", $pairs); Files = $fileHashes }
 }
@@ -8049,6 +8974,19 @@ function Invoke-ReviewRun {
         }
     }
 
+    # v3.20.0: an invalid HANDOFF_VERIFY_SKIP is refused before the confirmation, not after
+    # it: the code review's evidence comes from the Verifier, which would refuse it anyway.
+    if (-not $plan.PlanMode) {
+        $reviewSkip = Get-VerifySkipSetting
+        if (-not $reviewSkip.Ok) {
+            Write-Host "review-run: blocked."
+            Write-Host "Reason: $($reviewSkip.Error)"
+            Write-Host "No check was run and no Codex invocation was run."
+            Write-Host ""
+            exit 1
+        }
+    }
+
     $repoRoot = (Get-Location).Path
     $jsonlPath = Join-Path $repoRoot $ReviewJsonlName
     $lastPath  = Join-Path $repoRoot $ReviewLastName
@@ -8234,6 +9172,9 @@ function Invoke-ReviewRun {
         if ($claudeReview.SourceChanged) {
             if (Test-Path $lastPath) { Remove-Item $lastPath -Force -ErrorAction SilentlyContinue }
             Write-Host ""
+            # v3.20.0: a turn that broke the read-only boundary cannot be trusted with
+            # anything it could reach, the Verifier's record included.
+            [void](Remove-VerifyRecord)
             Write-Host "review-run: blocked - the read-only Reviewer turn modified the working tree."
             Write-Host "Reason: $($claudeReview.Error)"
             Write-Host "Stop category: Protocol Repair - a Reviewer must never edit what it reviews."
@@ -9058,6 +9999,9 @@ function Invoke-MasterRun {
         if ($claudeMaster.SourceChanged) {
             if (Test-Path $lastPath) { Remove-Item $lastPath -Force -ErrorAction SilentlyContinue }
             Write-Host ""
+            # v3.20.0: a turn that broke the read-only boundary cannot be trusted with
+            # anything it could reach, the Verifier's record included.
+            [void](Remove-VerifyRecord)
             Write-Host "master-run: blocked - the read-only Master turn modified the working tree."
             Write-Host "Reason: $($claudeMaster.Error)"
             Write-Host "Stop category: Protocol Repair - a Master routes work and must never perform it."
@@ -9850,7 +10794,7 @@ function Invoke-Cycle {
     if ($State -eq "NEEDS_INVESTIGATION") {
         Write-Host "Mode:         read-only investigation (source edits are prohibited and checked after the turn)"
     } else {
-        Write-Host "Note: Tests and lint cannot run during this turn (Bash is blocked). Run them manually after."
+        Write-Host "Note: Checks cannot run during this turn (Bash is blocked). Run them after it: handoff.ps1 verify"
     }
     Write-Host ""
 
@@ -9910,6 +10854,7 @@ function Invoke-Cycle {
     $preTurnState = $State
     $roleFileBefore = Get-RoleFileHash
     $claudeExit = Invoke-ImplementerTurn
+    Clear-VerifyRecordAfterImplementerTurn -CommandLabel $CommandLabel
     Assert-RoleFileUnchanged -Before $roleFileBefore -CommandLabel $CommandLabel
     Invoke-CredentialLeakGate -CommandLabel $CommandLabel
     $investigationBoundary = Get-InvestigationSourceBoundary -PreState $preTurnState
@@ -9921,7 +10866,7 @@ function Invoke-Cycle {
     Write-Host ""
     if ($claudeExit -eq 0) {
         Write-Host "$implementerTool turn complete (exit 0)."
-        Write-Host "Tests and lint were not run - execute them manually before committing."
+        Write-Host "Checks were not run in this turn. Run: handoff.ps1 verify"
         Write-Host ""
 
         # Re-read AI_HANDOFF.md to get post-turn state (pre-run values are stale)
@@ -10498,6 +11443,7 @@ function Invoke-Loop {
         $preImplementerState = $script:State
         $roleFileBefore = Get-RoleFileHash
         $claudeExit = Invoke-ImplementerTurn
+        Clear-VerifyRecordAfterImplementerTurn -CommandLabel "loop"
         Write-LoopLog "turn=$turnNo claudeExit=$claudeExit authorizedSoFar=$authorized"
         Assert-RoleFileUnchanged -Before $roleFileBefore -CommandLabel "loop"
         Invoke-CredentialLeakGate -CommandLabel "loop"
@@ -10627,6 +11573,19 @@ if ($BackgroundCommands -contains $Command) {
         if ((Get-AgentShell).IsAgent) { Write-BackgroundAgentInstruction; Write-Host "" }
         exit 1
     }
+    # v3.20.0: a verify running in another terminal rewrites VERIFY_LAST.json and holds the
+    # run marker; a long command started beside it would read both as its own turn's doing.
+    # Only the standalone Verifier's marker refuses here, so with no verify running these
+    # commands start exactly as before.
+    $verifierRun = Get-RunMarkerState
+    if ($verifierRun.Alive -and ($verifierRun.ProcessId -ne $PID) -and ($verifierRun.Kind -ceq $VerifyRunMarkerKind)) {
+        Write-Host ""
+        Write-Host "$($Command): not started - the Verifier (handoff.ps1 verify) is running in this project."
+        Write-Host "  Running:   $($verifierRun.Kind), process $($verifierRun.ProcessId), started $($verifierRun.StartedUtc) UTC"
+        Write-Host "  Wait for it to finish, or stop it: .\scripts\handoff.ps1 stop"
+        Write-Host ""
+        exit 1
+    }
     if (-not $isTheBackgroundRun) {
         $agentShell = Get-AgentShell
         if ($agentShell.IsAgent) { Start-BackgroundRun -Agent $agentShell }
@@ -10660,6 +11619,7 @@ switch ($Command) {
     "master-check" { Invoke-MasterCheck }
     "master-run"   { Invoke-MasterRun }
     "master-apply" { Invoke-MasterApply }
+    "verify"       { Invoke-Verify }
     "cycle"        { Invoke-Cycle }
     "run-next"     { Invoke-Cycle -CommandLabel "run-next" }
     "loop"         { Invoke-Loop }
@@ -10696,6 +11656,7 @@ switch ($Command) {
             Write-Host "  master-check              Dry-run the Master capture plan. Mutates nothing."
             Write-Host "  master-run [-TimeoutSeconds N] [-CodexModel M] [-CodexEffort E] [-AllowModelEscalation] [-Yes]  Run a read-only Master analysis and capture its route."
             Write-Host "  master-apply [-Yes]       Apply the captured Master route to AI_HANDOFF.md."
+            Write-Host "  verify [-TimeoutSeconds N]  Run the project's checks and record the result in VERIFY_LAST.json. Reports; does not block."
             Write-Host "  commit-check [-Message `"<msg>`"]  Dry-run the guarded commit plan. Never mutates git."
             Write-Host "  commit-approved -Message `"<msg>`" -Authorize `"I_AUTHORIZE_COMMIT`"  Create the approved local commit. No push, tag or release."
             Write-Host "  release-check -Version vX.Y.Z  Dry-run the guarded release plan. Never mutates git."

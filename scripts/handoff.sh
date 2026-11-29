@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# handoff.sh - Codex-Claude Handoff operator (Bash version, v3.19.0)
+# handoff.sh - Codex-Claude Handoff operator (Bash version, v3.20.0)
 # Commands: status, adapters, setup, next, start, commit-check
 # commit-approved, cycle, run-next, loop, release-check, release, sequence-check, sequence-advance,
-# review-check, review-run, review-apply, master-check, master-run, and master-apply require
-# PowerShell; use handoff.ps1.
+# review-check, review-run, review-apply, master-check, master-run, master-apply, and verify
+# require PowerShell; use handoff.ps1.
 
 set -euo pipefail
 
@@ -872,7 +872,7 @@ cmd_commit_check() {
             echo ""
             exit 1
         fi
-        local LOCAL_IGNORED="AI_HANDOFF.md NEXT_TURN.md USER_REQUEST.md HANDOFF_LOOP.log AI_SEQUENCE.md HANDOFF_RUN.json REVIEW.jsonl REVIEW_LAST.md MASTER.jsonl MASTER_LAST.md IMPLEMENTER.jsonl IMPLEMENTER_LAST.md IMPLEMENTER_COMMAND.md CODEX_REVIEW.jsonl CODEX_REVIEW_LAST.md CODEX_MASTER.jsonl CODEX_MASTER_LAST.md CLAUDE_IMPLEMENTER.jsonl CLAUDE_IMPLEMENTER_LAST.md CLAUDE_IMPLEMENTER_COMMAND.md .ai/roles/ROLE_ASSIGNMENT.md"
+        local LOCAL_IGNORED="AI_HANDOFF.md NEXT_TURN.md USER_REQUEST.md HANDOFF_LOOP.log AI_SEQUENCE.md HANDOFF_RUN.json REVIEW.jsonl REVIEW_LAST.md MASTER.jsonl MASTER_LAST.md IMPLEMENTER.jsonl IMPLEMENTER_LAST.md IMPLEMENTER_COMMAND.md CODEX_REVIEW.jsonl CODEX_REVIEW_LAST.md CODEX_MASTER.jsonl CODEX_MASTER_LAST.md CLAUDE_IMPLEMENTER.jsonl CLAUDE_IMPLEMENTER_LAST.md CLAUDE_IMPLEMENTER_COMMAND.md VERIFY_LAST.json .ai/roles/ROLE_ASSIGNMENT.md"
         local commit_files=() actual_files=()
         local line entry in_cf=false
         local status_suffix_re='^(.*[^[:space:]])[[:space:]]+\((new|new file|added|modified|updated|changed|deleted|removed|renamed)\)$'
@@ -1582,6 +1582,19 @@ cmd_master_blocked() {
     exit 1
 }
 
+# verify is PowerShell-only (v3.20.0): one runner owns the check discovery, the timeouts,
+# and the hash-bound VERIFY_LAST.json record. Bash runs no check and writes no record.
+cmd_verify_blocked() {
+    echo ""
+    echo "verify is not available in handoff.sh."
+    echo "The Verifier is implemented in PowerShell only so one runner owns the check discovery, the timeouts, and the hash-bound VERIFY_LAST.json record."
+    echo "To run it:   pwsh scripts/handoff.ps1 verify"
+    echo "No check was run and no record was written."
+    echo "Stop category: Environment/Preflight (tool unavailable) - not a user decision."
+    echo ""
+    exit 1
+}
+
 cmd_models_blocked() {
     echo ""
     echo "Model resolution is implemented by the PowerShell adapter."
@@ -1622,6 +1635,7 @@ case "$COMMAND" in
     master-check) cmd_master_blocked "master-check" ;;
     master-run)   cmd_master_blocked "master-run" ;;
     master-apply) cmd_master_blocked "master-apply" ;;
+    verify)       cmd_verify_blocked ;;
     cycle)        cmd_automation_blocked "cycle" ;;
     run-next)     cmd_automation_blocked "run-next" ;;
     loop)         cmd_automation_blocked "loop" ;;
@@ -1652,6 +1666,7 @@ case "$COMMAND" in
         echo "  master-check              Not available in handoff.sh; requires PowerShell (pwsh)."
         echo "  master-run                Not available in handoff.sh; requires PowerShell (pwsh)."
         echo "  master-apply              Not available in handoff.sh; requires PowerShell (pwsh)."
+        echo "  verify                    Not available in handoff.sh; requires PowerShell (pwsh)."
         echo "  cycle                     Not available in handoff.sh; requires PowerShell (pwsh)."
         echo "  run-next                  Alias of cycle; not available in handoff.sh."
         echo "  loop                      Not available in handoff.sh; requires PowerShell (pwsh)."

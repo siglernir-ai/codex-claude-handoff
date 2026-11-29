@@ -21,7 +21,7 @@ and budget limits; general question dialogue still advances through explicit tur
 
 > **New here? Read [START_HERE.md](START_HERE.md) first** - what this is, what it refuses to do, and why it blocks you.
 
-> **Current release: v3.19.0 public beta.** The project-local skill is opt-in by default. Selecting
+> **Current release: v3.20.0 public beta.** The project-local skill is opt-in by default. Selecting
 > `codex-claude-handoff` through `/skills` activates the bounded Codex -> Claude Code -> Codex
 > review workflow. Ordinary Codex requests remain ordinary unless the project owner
 > explicitly installs the optional always-on root instructions.
@@ -74,7 +74,7 @@ As a direct Windows alternative, open PowerShell in the project folder and run t
 pinned bootstrap command below. It uses the current folder automatically:
 
 ```powershell
-$setup = Join-Path $env:TEMP "codex-claude-handoff-setup.ps1"; Invoke-WebRequest "https://raw.githubusercontent.com/siglernir-ai/codex-claude-handoff/v3.19.0/bootstrap.ps1" -OutFile $setup; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setup
+$setup = Join-Path $env:TEMP "codex-claude-handoff-setup.ps1"; Invoke-WebRequest "https://raw.githubusercontent.com/siglernir-ai/codex-claude-handoff/v3.20.0/bootstrap.ps1" -OutFile $setup; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setup
 ```
 
 Then verify the local install from the same PowerShell window:
@@ -674,9 +674,150 @@ terminates the Codex process (and its children), preserves any partial
 or `AI_HANDOFF.md` change, and exits non-zero (exit 4). Raise `-TimeoutSeconds` for a
 review that legitimately needs longer.
 
+For a code review, the evidence in the prompt comes from the Verifier's runner (since
+v3.20.0; see `verify` below), which also writes `VERIFY_LAST.json` before the Reviewer starts
+(except where `verify` writes none: no readable `git status`, a project in a subfolder of its
+repository, no Current Task). It runs `typecheck` and `test` only, as before, and reads the
+protocol suite's standard output and standard error together and finds the `Results` line
+and the failing names in that raw text, as before. The prompt carries the same `PROJECT
+CHECKS` / `PROTOCOL-RUN TEST EVIDENCE` text and the same hashes taken after the checks, and
+the exit codes are v3.19.0's, except where one of these four new things applies:
+
+- Key-shaped text in a check's output (a credential shape, or a private key: its marker
+  and its body) reaches the prompt, the console and the
+  background log as `<REDACTED:...>`; that is the only difference in the prompt text. The
+  leak gate stops a run with exit 13 when a key
+  shows up in a capture it scans; a key redacted at the source can no longer be echoed back
+  into one.
+- A check skipped through `HANDOFF_VERIFY_SKIP` is named in the prompt as skipped by the
+  operator.
+- An unknown name in `HANDOFF_VERIFY_SKIP` is refused (exit 1) before the confirmation.
+- While a `verify` runs in another terminal, `review-run` refuses to start (exit 1); if that
+  `verify` started after `review-run`, a Claude Code Reviewer turn refuses to start instead
+  (exit 1).
+
+A plan review runs nothing and leaves the record alone.
+
 Bash does not implement these commands. `bash scripts/handoff.sh review-check`,
 `review-run`, and `review-apply` print a PowerShell-required message and exit without
 invoking Codex or changing `AI_HANDOFF.md`.
+
+### `verify [-TimeoutSeconds N]` (the Verifier, since v3.20.0)
+
+`verify` runs the project's checks outside any sandbox, in a PowerShell process of its own
+(see below). A `package.json` check passes on its exit code alone; the protocol suite
+passes, as in v3.19.0, on exit code 0 and a `Results` line that reports 0 failed.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\handoff.ps1 verify
+```
+
+Exit codes:
+
+- `0` - every check that ran passed.
+- `1` - at least one check failed or timed out, or the command was refused: a
+  `-TimeoutSeconds` below 1, an unknown name in `HANDOFF_VERIFY_SKIP`, or a turn that holds
+  a run marker already running in this project (see below).
+- `3` - no check to run, or no runner: no `package.json` checks, a `package.json` that does
+  not parse, no `npm`, or every check skipped.
+- `5` - the checks ran but `VERIFY_LAST.json` could not be written.
+- As for any work command, the setup gate stops it with `14` and the role checkpoint with `12`.
+
+What it runs and how:
+
+- **The checks.** If `scripts/protocol-tests.ps1` exists, the protocol suite is the only
+  check: it passes on a `Results` line with 0 failed and exit code 0 (standard output and
+  standard error are read together, in the order written, as `review-run` always read them),
+  and has no default timeout. Otherwise the `package.json` scripts `typecheck`, `test` and
+  `build`, in that order, each only if declared (a `no test specified` placeholder does not
+  count), 600 seconds each. An explicit `-TimeoutSeconds` replaces that ceiling, and gives
+  the suite one. Lint is never run. **The Verifier knows `package.json` only**: a Python
+  project, or any project without those scripts, gets `NO CHECKS`. The suite path does not
+  support a project on a UNC path (`\\server\share\...`): `cmd` refuses a UNC working
+  folder, so the suite reads as `INCONCLUSIVE`.
+- **Build is `verify`'s alone.** A build can write files and change what a review sees, so
+  in this version `review-run` keeps running `typecheck` and `test` only.
+- **Skipping a check.** `HANDOFF_VERIFY_SKIP=build` (comma-separated: `typecheck`, `test`,
+  `build`, any letter case) skips it. A skipped check is printed, recorded, shown on the
+  Verifier line and named in the Reviewer's prompt as skipped by the operator. A name the
+  current run does not include is printed and recorded as asked, and skips nothing.
+- **Secrets in the output.** Each check's output passes through the credential gate's key
+  shapes before it is shown, stored or put in a prompt; a match is replaced with
+  `<REDACTED:...>`, counted in the record, and one warning line says so. A real private key
+  goes as a whole block: the `-----BEGIN ... PRIVATE KEY-----` line, the base64 body lines
+  after it and the `END` line if there is one, also when the key is written on one line with
+  `\n` separators. A line that only names the header, such as a test name, loses just the
+  header. The suite's `Results` line and failing names are read from the raw output, so
+  redaction cannot hide one. The last-lines tail is redacted again after it is cut. While a
+  check runs, its raw output sits in two temporary files under `%TEMP%`; a run killed by
+  `stop` or by closing its terminal leaves them there.
+- **Its own process.** Typed in your own PowerShell window, the script runs inside that
+  shell, and a `stop` aimed at the checks would close the shell. So `verify` starts itself
+  again as a child process (the same PowerShell, the same window, no new window; from the ISE,
+  the console PowerShell of the same version), waits for
+  it, and exits with its exit code. The child holds the run marker: `stop` ends it and its
+  checks and leaves your terminal open. A background `verify` is already its own process.
+  The child writes to the console directly, so `*>` or `Start-Transcript` in that shell
+  does not capture it; to capture the output, run
+  `powershell -File scripts\handoff.ps1 verify`. From the ISE the output may not appear in
+  the ISE pane; use a console window, or read the result with `status`.
+- **One `verify` at a time, and nothing long beside it.** `verify` is refused while a
+  background run is in progress, or while a turn that holds a run marker runs in another
+  terminal: an automated Implementer turn (Claude Code or Codex), a read-only Claude Code
+  Reviewer or Master turn, or another `verify`. A Codex read-only Reviewer or Master turn
+  holds no marker, so `verify` is not refused beside it. From an agent's shell it starts in
+  the background (no `-Yes` needed; read the result with `wait`). While it runs, `status`
+  shows it as a running turn, a role change waits for it, `stop` ends it,
+  and `cycle`, `run-next`, `loop`, `review-run`, `master-run` and a second `verify` refuse to
+  start (exit 1). When it ends it removes the run marker only if the marker is still its own.
+  A `verify` started after one of those began (while `review-run` runs its checks, or
+  between two turns of a `loop`) is not refused; instead the read-only Claude Code turn that
+  comes next does not start while it runs, names it, and exits 1. A small window remains: a
+  `verify` that starts in the moment between that check and the turn's own marker, or
+  between the turn's end and its after-turn check, can still make the turn fail with exit 5.
+  Start `verify` when nothing else is running. A `verify` that is killed by closing its
+  terminal leaves its marker behind; the next read-only Claude Code turn removes it before
+  it starts, and `stop` removes it too.
+
+The record, `VERIFY_LAST.json` (local, gitignored, never committed):
+
+- **What it holds.** The task, `HEAD`, every check's command, exit code, status, duration and
+  last output lines, the checks skipped and the skip names asked for, and the working tree:
+  every path `git status` shows (local coordination files excluded) with its SHA-256, a
+  deleted file as `MISSING`, hashed before the checks ran. Also the paths a check left
+  behind, whether the task changes its own checks (`package.json` or the suite file is in
+  that tree), and how many values were redacted.
+- **How it is written.** It is deleted at the start of every run and written in one piece
+  at the end, with its time in the invariant culture. A run that crashes leaves none; a torn
+  file reads as unreadable. In three cases the checks still run and decide the exit code,
+  one line says why, and no record is written: `git status` cannot be read; **the project
+  is a subfolder of its git repository** (`git status` names paths from the repository's
+  top, so nothing could be bound from here; open the project at the repository's top
+  folder to get a record); or `AI_HANDOFF.md` names no Current Task.
+- **How it is read.** The reader is strict: every field it knows must have its type and
+  value (including each check's duration and tail), and the stored result must be the one
+  its checks give. Anything else is `UNREADABLE`; a field it does not know is ignored. A
+  record that is well formed counts only while the task, `HEAD`, the set of changed files
+  and every hash still match; otherwise it is `STALE`. In a subfolder of a repository no
+  record is read at all.
+- **Where you see it.** `work`, `status` and the commit plan (`commit-check`,
+  `commit-approved`) print one `Verifier:` line in `READY_FOR_REVIEW`, `REVIEW_DONE` and
+  `IMPLEMENTED`: `PASS ... (same tree, <time>)`, `FAIL`, `NO CHECKS`, `NOT RUN`, `STALE`,
+  `UNREADABLE`, or `NO RECORD` in a subfolder of a repository. `doctor` names the checks
+  `verify` would run, without running them.
+- **It reports; it does not block.** In this version no exit code and no gate depends on
+  the record. `review-run` writes it before the Reviewer starts, so a read-only Reviewer turn
+  that rewrites it is refused like one that edits the code; after any read-only boundary
+  violation (`review-run` or `master-run`, exit 5) the record is deleted.
+- **What the harness guarantees, and what it does not.** An automated Implementer turn
+  (`cycle`, `run-next`, `loop`) that ends through the harness leaves no record: the harness
+  deletes it right after the turn. That does not cover a harness that is killed mid-turn, a
+  process the turn left running, or any agent with a shell in a chat window: anything with
+  write access to the project folder can write this file. The record is as trustworthy as
+  the machine it runs on.
+
+Bash does not implement `verify`: `bash scripts/handoff.sh verify` refuses and points to
+PowerShell.
 
 ### `review-apply [-Yes]` (automated Reviewer turn, since v1.3.0)
 
@@ -815,7 +956,7 @@ handoff. Run the guarded `review-run` + `review-apply` commands explicitly, past
 or use the per-session `loop -IncludeReviewer` opt-in. Codex remains a tool independent from
 the Claude Code Implementer in every mode.
 
-**Bash is blocked during the assisted turn.** Claude Code cannot run tests, typecheck, or lint. Run these manually after the turn completes.
+**Bash is blocked during the assisted turn.** Claude Code cannot run tests, typecheck, or lint. Run them after the turn completes: `handoff.ps1 verify` (since v3.20.0) runs the project's checks and records the result.
 
 **No automatic commit, push, or deploy.** `cycle` never calls `git add`, `git commit`, `git push`, deploy commands, DB commands, or secret commands.
 

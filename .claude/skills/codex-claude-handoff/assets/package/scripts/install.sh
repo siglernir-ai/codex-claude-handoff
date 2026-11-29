@@ -323,9 +323,34 @@ while IFS= read -r -d '' src; do
     fi
 done < <(find "$TEMPLATES_DIR" -type f -print0)
 
+# v3.20.0: reconcile line by line, as install.ps1 does. This compared the bare name
+# "AI_HANDOFF.md" with whole lines, and the snippet's lines are root-anchored
+# ("/AI_HANDOFF.md"), so it never matched: every run appended the whole snippet again. A
+# first install appends the snippet; an upgrade appends only the lines that are missing,
+# once, under one header. Existing lines and hand-written additions are left untouched.
 GITIGNORE_PATH="$TARGET_PATH/.gitignore"
-if ! grep -qFx "AI_HANDOFF.md" "$GITIGNORE_PATH" 2>/dev/null; then
-    printf '\n%s\n' "$(cat "$TEMPLATES_DIR/gitignore-snippet.txt")" >> "$GITIGNORE_PATH"
+SNIPPET_PATH="$TEMPLATES_DIR/gitignore-snippet.txt"
+if [ -f "$SNIPPET_PATH" ]; then
+    if ! grep -qF "AI_HANDOFF.md" "$GITIGNORE_PATH" 2>/dev/null; then
+        printf '\n%s\n' "$(tr -d '\r' < "$SNIPPET_PATH")" >> "$GITIGNORE_PATH"
+    else
+        _ignore_current="$(tr -d '\r' < "$GITIGNORE_PATH" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        _ignore_missing=()
+        while IFS= read -r _ignore_line || [ -n "$_ignore_line" ]; do
+            _ignore_line="${_ignore_line%$'\r'}"
+            _ignore_line="$(printf '%s' "$_ignore_line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+            case "$_ignore_line" in ""|\#*) continue ;; esac
+            if ! printf '%s\n' "$_ignore_current" | grep -qxF -- "$_ignore_line"; then
+                _ignore_missing+=("$_ignore_line")
+            fi
+        done < "$SNIPPET_PATH"
+        if [ "${#_ignore_missing[@]}" -gt 0 ]; then
+            {
+                printf '\n# Codex-Claude handoff protocol (added by upgrade)\n'
+                printf '%s\n' "${_ignore_missing[@]}"
+            } >> "$GITIGNORE_PATH"
+        fi
+    fi
 fi
 
 # v3.9.0: keep Claude Code's file tools out of files that hold credentials. Same rules

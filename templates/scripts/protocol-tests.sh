@@ -169,6 +169,14 @@ run_handoff "$fx" master-apply
 echo "$RH_OUT" | grep -qiE "powershell|blocked|not (available|supported)"
 check "master-apply is honestly refused in Bash" $?
 
+# v3.20.0: the Verifier is PowerShell-only. Bash refuses it, runs no check, writes no record.
+run_handoff "$fx" verify
+[ "$RH_CODE" -ne 0 ] && printf '%s' "$RH_OUT" | grep -q "verify is not available in handoff.sh" && printf '%s' "$RH_OUT" | grep -q "pwsh scripts/handoff.ps1 verify" && [ ! -e "$fx/VERIFY_LAST.json" ]
+check "verify is honestly refused in Bash, non-zero, and writes no record" $? "code=$RH_CODE $RH_OUT"
+run_handoff "$fx"
+printf '%s\n' "$RH_OUT" | grep -qE '^  verify +Not available in handoff.sh; requires PowerShell \(pwsh\)\.$'
+check "the Bash usage lists verify as PowerShell-only" $? "$RH_OUT"
+
 # v3.19.0: the Bash usage points at the command card, in one line.
 run_handoff "$fx"
 [ "$RH_CODE" -eq 0 ] && [ "$(printf '%s\n' "$RH_OUT" | grep -c 'COMMANDS\.md')" -eq 1 ]
@@ -202,6 +210,32 @@ check "fresh Bash install succeeds" $install_code "$install_out"
 check "install.sh does not install the Windows launcher HANDOFF.cmd" $?
 cmp -s "$install_target/COMMANDS.md" "$REPO_ROOT/templates/COMMANDS.md"
 check "install.sh installs COMMANDS.md as shipped" $?
+
+# v3.20.0: install.sh reconciles .gitignore line by line. It used to compare the bare name
+# AI_HANDOFF.md with whole lines while the snippet's lines are root-anchored, so every run
+# appended the whole snippet again.
+grep -qxF "/VERIFY_LAST.json" "$install_target/.gitignore"
+check "a fresh Bash install ignores VERIFY_LAST.json" $?
+gi_dup_target="$FIXTURE_ROOT/bash-install-gitignore-twice"
+mkdir -p "$gi_dup_target"
+git -C "$gi_dup_target" init -q
+bash "$SCRIPT_DIR/install.sh" "$gi_dup_target" >/dev/null 2>&1
+bash "$SCRIPT_DIR/install.sh" "$gi_dup_target" --force >/dev/null 2>&1
+gi_dups="$(tr -d '\r' < "$gi_dup_target/.gitignore" | grep -v '^[[:space:]]*$' | sort | uniq -d)"
+[ -z "$gi_dups" ] && [ "$(grep -c '^/AI_HANDOFF.md' "$gi_dup_target/.gitignore")" -eq 1 ]
+check "two Bash installs leave no duplicate .gitignore line" $? "$gi_dups"
+gi_up_target="$FIXTURE_ROOT/bash-install-gitignore-upgrade"
+mkdir -p "$gi_up_target"
+git -C "$gi_up_target" init -q
+bash "$SCRIPT_DIR/install.sh" "$gi_up_target" >/dev/null 2>&1
+grep -vxF "/VERIFY_LAST.json" "$gi_up_target/.gitignore" > "$gi_up_target/.gitignore.v319"
+mv -f "$gi_up_target/.gitignore.v319" "$gi_up_target/.gitignore"
+gi_before="$(cat "$gi_up_target/.gitignore")"
+bash "$SCRIPT_DIR/install.sh" "$gi_up_target" --force >/dev/null 2>&1
+gi_after="$(cat "$gi_up_target/.gitignore")"
+gi_added="$(printf '%s\n' "$gi_after" | tail -n +"$(( $(printf '%s\n' "$gi_before" | wc -l) + 1 ))" | grep -v '^[[:space:]]*$' | grep -v '^#')"
+[ "${gi_after#"$gi_before"}" != "$gi_after" ] && [ "$gi_added" = "/VERIFY_LAST.json" ] && [ "$(grep -cxF '/VERIFY_LAST.json' "$gi_up_target/.gitignore")" -eq 1 ]
+check "a Bash upgrade of a v3.19.0 .gitignore appends exactly /VERIFY_LAST.json, once, and keeps every line" $? "added=[$gi_added]"
 
 cat > "$install_target/AI_HANDOFF.md" <<'EOF'
 # AI Handoff
@@ -463,6 +497,16 @@ else
     outa="$( cd "$FXA" && bash "$HANDOFF_SH" commit-check 2>&1 )"
     printf '%s' "$outa" | grep -q "Commit: ALLOWED"
     check "bash exact-scope reads annotated Changed Files entries" $? "$outa"
+
+    # v3.20.0: VERIFY_LAST.json is a local coordination file. Un-ignored, it must not block
+    # Bash commit-check or be listed as a file to commit.
+    FXV="$BASH_TMP/verify-record"; mkdir -p "$FXV"; scope_fixture "$FXV"
+    printf 'a\n' > "$FXV/a space.md"
+    printf '{"handoffVerification":1}\n' > "$FXV/VERIFY_LAST.json"
+    write_handoff "$FXV" "a space.md"
+    outv="$( cd "$FXV" && bash "$HANDOFF_SH" commit-check 2>&1 )"
+    printf '%s' "$outv" | grep -q "Commit: ALLOWED" && ! printf '%s' "$outv" | grep -q "VERIFY_LAST.json"
+    check "bash commit-check ignores an un-ignored VERIFY_LAST.json" $? "$outv"
 
     # git status failing must block, never approve a partial set.
     FX3="$BASH_TMP/nogit"; mkdir -p "$FX3/.ai/roles"

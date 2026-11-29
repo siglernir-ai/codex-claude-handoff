@@ -117,9 +117,9 @@ keeps its context small by rule (since v3.8.0):
   run in a terminal, where every turn is a fresh, small `codex exec` instead of a growing
   conversation.
 - **Do not do the harness's work.** Do not install dependencies or run the project's
-  builds yourself to unblock a review: `review-run` runs the project's `typecheck` and
-  `test` scripts outside the sandbox and hands the Reviewer the result (since v3.10.1).
-  When that evidence says dependencies are missing, installing them is the user's call.
+  builds yourself: `handoff.ps1 verify` runs `typecheck`, `test` and `build` outside the
+  sandbox and records the result (since v3.20.0); `review-run` runs the first two. When
+  that evidence says dependencies are missing, installing them is the user's call.
 
 The budget never relaxes a safety gate. Role checks, turn ownership, exact scope,
 verification evidence, and user authorization apply in full; when a gate requires a
@@ -440,6 +440,15 @@ After Implementer implementation, the Reviewer should verify using safe read-onl
 - npm.cmd run typecheck (if available)
 - npm.cmd run lint (if available)
 - npm.cmd test (if available)
+
+Since v3.20.0 the harness runs the checks itself: `handoff.ps1 verify` runs the
+`package.json` scripts `typecheck`, `test` and `build` (or this repository's protocol
+suite), decides by exit code, and writes `VERIFY_LAST.json`, bound to the task, `HEAD`
+and every file `git status` shows with its SHA-256. `review-run` runs `typecheck` and
+`test` only, as before, writes the same record before the Reviewer starts, and puts the
+result in its prompt. Lint is not run. The record knows `package.json` only (a Python
+project gets NO CHECKS), it reports and does not block, and it is as trustworthy as the
+machine: anything with a shell in the folder can write it.
 
 Reviewer checklist:
 - Run git status and confirm the file list matches AI_HANDOFF.md Changed Files exactly.

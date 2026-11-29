@@ -145,6 +145,8 @@ After every significant implementation, update `AI_HANDOFF.md` with all fields b
 - Reviewer: review the changed files listed above and confirm whether the implementation matches scope.
 ```
 
+Never write `VERIFY_LAST.json`: it is the harness's record of `handoff.ps1 verify`.
+
 Verification guidance: list every command you ran and summarize its output. For documentation-only changes write "none - documentation change". Manual Check should state what you expected and what you observed, not just a pass/fail label.
 
 If blocked, use:
