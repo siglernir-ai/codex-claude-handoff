@@ -21,7 +21,7 @@ and budget limits; general question dialogue still advances through explicit tur
 
 > **New here? Read [START_HERE.md](START_HERE.md) first** - what this is, what it refuses to do, and why it blocks you.
 
-> **Current release: v3.20.0 public beta.** The project-local skill is opt-in by default. Selecting
+> **Current release: v3.20.1 public beta.** The project-local skill is opt-in by default. Selecting
 > `codex-claude-handoff` through `/skills` activates the bounded Codex -> Claude Code -> Codex
 > review workflow. Ordinary Codex requests remain ordinary unless the project owner
 > explicitly installs the optional always-on root instructions.
@@ -74,7 +74,7 @@ As a direct Windows alternative, open PowerShell in the project folder and run t
 pinned bootstrap command below. It uses the current folder automatically:
 
 ```powershell
-$setup = Join-Path $env:TEMP "codex-claude-handoff-setup.ps1"; Invoke-WebRequest "https://raw.githubusercontent.com/siglernir-ai/codex-claude-handoff/v3.20.0/bootstrap.ps1" -OutFile $setup; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setup
+$setup = Join-Path $env:TEMP "codex-claude-handoff-setup.ps1"; Invoke-WebRequest "https://raw.githubusercontent.com/siglernir-ai/codex-claude-handoff/v3.20.1/bootstrap.ps1" -OutFile $setup; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setup
 ```
 
 Then verify the local install from the same PowerShell window:
@@ -701,6 +701,48 @@ A plan review runs nothing and leaves the record alone.
 Bash does not implement these commands. `bash scripts/handoff.sh review-check`,
 `review-run`, and `review-apply` print a PowerShell-required message and exit without
 invoking Codex or changing `AI_HANDOFF.md`.
+
+### Task Preset: `standard` or `critical` (since v3.20.1)
+
+Each task has a depth level: one line in the Status section of `AI_HANDOFF.md`,
+`- Task Preset: standard` or `- Task Preset: critical`. No line means `standard`, so a task
+written before v3.20.1 behaves exactly as it did. Two lines, or any other value, make
+`review-check`, `review-run`, `review-apply`, `commit-check`, `commit-approved`,
+`release-check` and `release` refuse until the line is fixed with
+`.\scripts\handoff.ps1 preset -Set <standard|critical>`.
+
+- **The level can only go up.** A task whose changed files touch a sensitive area is
+  `critical` whatever the line says, and `status` says why, for example
+  `Task Preset:  critical (required: supabase/migrations/007.sql)`. Nothing lowers it while
+  the reason is there: not the Master, not `preset`, not the window.
+- **Sensitive areas**, decided by path alone so PowerShell and Bash agree: a `.env` file
+  (`.env`, `.env.*` or `*.env`, not one whose name holds example, sample or template),
+  `.mcp.json`, `.codex/config.toml`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `credentials.json`,
+  `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`; `*.sql`, a `migrations`, `migration`,
+  `migrate` or `alembic` folder, `prisma/schema.prisma`; an `auth`, `authentication` or
+  `authorization` folder, a file named `auth.*`; any
+  name containing `payment`, `billing` or `stripe`. A Status line
+  `- Authorized Operations: database` counts too. The paths are the declared Changed Files
+  and what `git status` shows, both; a staged rename counts by its old path too.
+- **What `critical` requires.** Two review passes, both through `review-run` and
+  `review-apply`. Pass 1 is the normal code review. When `review-apply` approves it, the
+  task stays `READY_FOR_REVIEW`, and the next `review-run` works out from the evidence that
+  pass 2 is due: a security review with its own prompt, captured to `REVIEW_SECURITY_LAST.md`
+  and `REVIEW_SECURITY.jsonl` (local, gitignored). Each pass leaves a harness record bound to
+  the SHA-256 of the files, under either review rule. A rejection in either pass returns the
+  task to the Implementer, and both passes run again. `commit-check`, `commit-approved`,
+  `release-check` and `release` need both records, valid, for the same bytes; a
+  `REVIEW_DONE` set by hand does not count. `loop -IncludeReviewer` runs both when it has
+  the turns.
+- **Who sets it.** The Master proposes it: `master-run` asks for a `TASK_PRESET:` line, and
+  `master-apply` writes `critical` and never lowers a level. The user runs
+  `.\scripts\handoff.ps1 preset` to see it and `preset -Set <value>` to change it, or uses
+  the `Depth` row of the roles window. A new task (`start`, `task-next`) starts at
+  `standard`, and also drops `Authorized Operations`, which now survives every other Status
+  rewrite for the life of the task.
+- `work`, `status` and the commit plan show the level; for a critical task they also say
+  which pass is next and which records exist. In Bash, `status` shows the level and
+  `commit-check` refuses a critical task and points to PowerShell.
 
 ### `verify [-TimeoutSeconds N]` (the Verifier, since v3.20.0)
 

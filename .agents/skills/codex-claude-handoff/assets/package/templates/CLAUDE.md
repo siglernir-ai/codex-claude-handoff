@@ -126,6 +126,8 @@ After every significant implementation, update `AI_HANDOFF.md` with all fields b
 - Reviewer: review the changed files listed above and confirm whether the implementation matches scope.
 ```
 
+Keep any `- Task Preset:` and `- Authorized Operations:` line already in the Status section as it is; never remove or change it. A `critical` task gets two reviews, code then security.
+
 Verification guidance: list every command you ran and summarize its output (e.g. "git diff: 2 files changed, 15 insertions"). For documentation-only changes write "none - documentation change". Manual Check should state what you expected and what you observed, not just a pass/fail label.
 
 If blocked, use:

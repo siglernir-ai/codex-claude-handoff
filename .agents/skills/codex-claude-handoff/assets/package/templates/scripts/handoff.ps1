@@ -20,6 +20,7 @@ param(
     [string]$Model,
     [string]$CodexModel,
     [string]$CodexEffort,
+    [string]$Set,
     [int]$TimeoutSeconds = 180,
     [switch]$Yes,
     [switch]$IncludeMaster,
@@ -125,6 +126,172 @@ function Read-HandoffState {
     }
     if ($StateAlias.ContainsKey($status.State)) { $status.State = $StateAlias[$status.State] }
     return $status
+}
+
+# --- v3.20.1: ONE function builds the Status section ---
+#
+# Six commands rewrote the Status section, each from its own list of lines, and each dropped
+# every line it did not know. review-apply dropped '- Authorized Operations:' that way, and a
+# '- Task Preset: critical' line would have gone the same way, turning a critical task into a
+# standard one without a word. Every writer now goes through this function, and the suite
+# checks that no other line of this file writes a State line.
+#
+# The two lines a task carries for its whole life are copied verbatim from the current Status,
+# every copy of them, so a broken declaration (two lines, an unknown value) still breaks the
+# gates after a rewrite instead of being repaired by accident. -NewTask drops them: a new task
+# starts at standard and with no authorization. -TaskPreset replaces every Task Preset line
+# with one; it is how preset and master-apply set the level.
+$StatusCarriedLinePattern = '^- (Task Preset|Authorized Operations):'
+
+function New-HandoffStatusBody {
+    param(
+        [string]$StateValue,
+        [string]$WaitingForValue,
+        [string]$UpdatedBy,
+        [string]$UpdatedAt,
+        [string]$Task,
+        [string]$ProfileValue,
+        [string[]]$FromLines = @(),
+        [switch]$NewTask,
+        [string]$TaskPreset = ""
+    )
+    $body = [System.Collections.Generic.List[string]]::new()
+    $body.Add("- State: $StateValue")
+    $body.Add("- Waiting For: $WaitingForValue")
+    $body.Add("- Last Updated By: $UpdatedBy")
+    $body.Add("- Last Updated At: $UpdatedAt")
+    $body.Add("- Current Task: $Task")
+    $body.Add("- Model Profile: $ProfileValue")
+    $presetWritten = $false
+    if (-not $NewTask) {
+        foreach ($line in (Get-SectionLines -Lines $FromLines -Heading "Status")) {
+            if ($line -notmatch $StatusCarriedLinePattern) { continue }
+            if ($Matches[1] -eq "Task Preset" -and $TaskPreset -ne "") {
+                if (-not $presetWritten) { $body.Add("- Task Preset: $TaskPreset"); $presetWritten = $true }
+                continue
+            }
+            $body.Add($line.TrimEnd())
+        }
+    }
+    if ($TaskPreset -ne "" -and -not $presetWritten) { $body.Add("- Task Preset: $TaskPreset") }
+    return ,$body.ToArray()
+}
+
+# --- v3.20.1: the task's depth level, standard or critical ---
+#
+# One optional Status line, '- Task Preset: standard' or '- Task Preset: critical'. No line
+# is standard, so a task written before this version is unchanged. Two lines or an unknown
+# value is not guessed at: review, commit and release refuse and name the fix.
+#
+# The declared level can only raise. A task that touches a sensitive area is critical
+# whatever the line says, and nothing lowers it while that is so: not the Master, not the
+# preset command, not the window. The areas are decided by path alone, so that handoff.sh
+# answers exactly as this file does (its _sensitive_path_area is the same table, and the
+# suite holds the two to one list of paths). The paths are the task's changed files: the
+# declared Changed Files and what git status shows, both, so neither list can hide one. A
+# staged rename or copy counts by both its new and its old path.
+$TaskPresetValues = @("standard", "critical")
+$TaskPresetFix = ".\scripts\handoff.ps1 preset -Set <standard|critical>"
+
+function Get-TaskPresetDeclaration {
+    param([string[]]$FromLines = $Lines)
+    $found = @()
+    foreach ($line in (Get-SectionLines -Lines $FromLines -Heading "Status")) {
+        if ($line -match '^- Task Preset:(.*)$') { $found += $Matches[1].Trim() }
+    }
+    $result = @{ Ok = $true; Declared = ($found.Count -gt 0); Value = "standard"; Error = "" }
+    if ($found.Count -gt 1) {
+        $result.Ok = $false
+        $result.Error = "AI_HANDOFF.md Status declares 'Task Preset:' $($found.Count) times. Keep exactly one line, '- Task Preset: standard' or '- Task Preset: critical'. Fix it with: $TaskPresetFix"
+    } elseif ($found.Count -eq 1) {
+        $value = $found[0].ToLowerInvariant()
+        if ($TaskPresetValues -notcontains $value) {
+            $result.Ok = $false
+            $result.Error = "AI_HANDOFF.md Status declares 'Task Preset: $($found[0])'. The value must be standard or critical. Fix it with: $TaskPresetFix"
+        } else {
+            $result.Value = $value
+        }
+    }
+    return $result
+}
+
+# The sensitive-path table. Returns the area (secrets, database, auth, payments) or "".
+# Case does not matter; a backslash counts as a slash.
+#   secrets:  a file named .env, .env.<anything> or <anything>.env, unless the name holds
+#             example, sample or template; .mcp.json; .codex/config.toml; *.pem; *.key;
+#             *.p12; *.pfx; credentials.json; id_rsa, id_dsa, id_ecdsa, id_ed25519
+#   database: *.sql; any folder (or file) named migrations, migration, migrate or alembic;
+#             prisma/schema.prisma
+#   auth:     any folder (or file) named auth, authentication or authorization; a file
+#             whose name starts auth.
+#   payments: any folder or file name that contains payment, billing or stripe
+# 'Authorized Operations: database' in Status counts as database too (Get-TaskPresetState).
+function Get-SensitivePathArea {
+    param([string]$Path)
+    $p = ([string]$Path).Replace('\', '/').Trim().ToLowerInvariant()
+    while ($p.StartsWith('./')) { $p = $p.Substring(2) }
+    $p = $p.TrimEnd('/')
+    $parts = @($p.Split('/') | Where-Object { $_ -ne '' })
+    if ($parts.Count -eq 0) { return "" }
+    $name = $parts[$parts.Count - 1]
+    $parent = if ($parts.Count -ge 2) { $parts[$parts.Count - 2] } else { "" }
+    if (($name -eq '.env' -or $name.StartsWith('.env.') -or $name.EndsWith('.env')) -and $name -notmatch 'example|sample|template') { return "secrets" }
+    if ($name -eq '.mcp.json') { return "secrets" }
+    if ($parent -eq '.codex' -and $name -eq 'config.toml') { return "secrets" }
+    if ($name.EndsWith('.pem') -or $name.EndsWith('.key') -or $name.EndsWith('.p12') -or $name.EndsWith('.pfx')) { return "secrets" }
+    if (@('credentials.json', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519') -contains $name) { return "secrets" }
+    if ($name.EndsWith('.sql')) { return "database" }
+    if (($parts -contains 'migrations') -or ($parts -contains 'migration') -or ($parts -contains 'migrate') -or ($parts -contains 'alembic')) { return "database" }
+    if ($parent -eq 'prisma' -and $name -eq 'schema.prisma') { return "database" }
+    if (($parts -contains 'auth') -or ($parts -contains 'authentication') -or ($parts -contains 'authorization')) { return "auth" }
+    if ($name.StartsWith('auth.')) { return "auth" }
+    if ($p -match 'payment|billing|stripe') { return "payments" }
+    return ""
+}
+
+# The effective level. -GitFiles takes a git status file list a caller already read.
+function Get-TaskPresetState {
+    param([string[]]$FromLines = $Lines, [object]$GitFiles = $null)
+    $declaration = Get-TaskPresetDeclaration -FromLines $FromLines
+    $paths = [System.Collections.Generic.List[string]]::new()
+    foreach ($f in @(Get-ReleaseChangedFiles -FromLines $FromLines)) { if (-not $paths.Contains([string]$f)) { $paths.Add([string]$f) } }
+    if ($null -eq $GitFiles) {
+        $gitRead = Get-GitChangedFilesForRelease
+        $GitFiles = if ($gitRead.Ok) { $gitRead.Files } else { @() }
+    }
+    foreach ($f in @($GitFiles)) { if (-not [string]::IsNullOrEmpty([string]$f) -and -not $paths.Contains([string]$f)) { $paths.Add([string]$f) } }
+    # A rename or copy out of a sensitive area counts by its old path too.
+    $statusRead = Get-GitStatusFields
+    if ($statusRead.Ok) {
+        foreach ($f in @(ConvertFrom-GitStatusRenameSources -Fields $statusRead.Fields)) { if (-not $paths.Contains([string]$f)) { $paths.Add([string]$f) } }
+    }
+    $sorted = [string[]]$paths.ToArray()
+    [System.Array]::Sort($sorted, [System.StringComparer]::Ordinal)
+    $reasons = [System.Collections.Generic.List[string]]::new()
+    foreach ($p in $sorted) { if ((Get-SensitivePathArea -Path $p) -ne "") { $reasons.Add($p) } }
+    foreach ($line in (Get-SectionLines -Lines $FromLines -Heading "Status")) {
+        if ($line -match "^- Authorized Operations:\s*(.+)$") {
+            $tokens = @($Matches[1] -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() })
+            if (($tokens -contains $DatabaseOperationToken) -and -not $reasons.Contains("Authorized Operations: database")) { $reasons.Add("Authorized Operations: database") }
+        }
+    }
+    $required = ($reasons.Count -gt 0)
+    $effective = if ($required -or $declaration.Value -eq "critical") { "critical" } else { "standard" }
+    $display = $effective
+    if ($required) {
+        $display = "critical (required: $($reasons[0])$(if ($reasons.Count -gt 1) { ", +$($reasons.Count - 1) more" }))"
+    }
+    if (-not $declaration.Ok) { $display = "INVALID - $($declaration.Error)" }
+    return @{
+        Ok = $declaration.Ok
+        Error = $declaration.Error
+        Declared = $declaration.Declared
+        DeclaredValue = $declaration.Value
+        Effective = $effective
+        Required = $required
+        Reasons = $reasons.ToArray()
+        Display = $display
+    }
 }
 
 # --- Dynamic model routing ---
@@ -665,6 +832,39 @@ function Get-SingleVendorCommitBlock {
     return $reasons[0]
 }
 
+# v3.20.1: the same promise for a task's level: status, user-next and work do not offer a
+# commit that commit-check refuses because the level line is broken or a critical task's
+# two review passes are not both in place. Returns the first reason, or "".
+function Get-CriticalCommitBlock {
+    if ($State -ne "REVIEW_DONE") { return "" }
+    $presetState = Get-TaskPresetState
+    if (-not $presetState.Ok) { return $presetState.Error }
+    if ($presetState.Effective -ne "critical") { return "" }
+    $reasons = Get-CriticalReviewErrors -Files @(Get-ReleaseChangedFiles)
+    if ($reasons.Count -eq 0) { return "" }
+    return $reasons[0]
+}
+
+function Write-CriticalCommitBlock {
+    param([string]$Reason)
+    if ($Reason.Contains("Fix it with: ")) {
+        Write-Host "Do this next: repair the Task Preset line in the Status section of AI_HANDOFF.md."
+        Write-Host "Reason:      $Reason"
+        Write-Host "commit-check and commit-approved refuse this task until then."
+        Write-Host ""
+        return
+    }
+    Write-Host "Do this next: this task is critical, and it needs two reviews from the harness before it can be committed."
+    Write-Host "Reason:      $Reason"
+    Write-Host ""
+    Write-Host "Set State: READY_FOR_REVIEW / Waiting For: Reviewer in AI_HANDOFF.md, then run, twice if needed:"
+    Write-Host "  .\scripts\handoff.ps1 review-run"
+    Write-Host "  .\scripts\handoff.ps1 review-apply"
+    Write-Host "The first review-run is the code review, the second the security review. commit-check and"
+    Write-Host "commit-approved refuse this REVIEW_DONE until both are approved for the same bytes."
+    Write-Host ""
+}
+
 function Write-SingleVendorCommitBlock {
     param([string]$Reason)
     Write-Host "Do this next: the review must come from the harness before this can be committed."
@@ -864,6 +1064,10 @@ $ReviewJsonlName = "REVIEW.jsonl"
 $ReviewLastName  = "REVIEW_LAST.md"
 $LegacyReviewJsonlName = "CODEX_REVIEW.jsonl"
 $LegacyReviewLastName  = "CODEX_REVIEW_LAST.md"
+# v3.20.1: a critical task's second review pass, the security pass, has captures of its
+# own, so the first pass's capture and harness record survive while the second one runs.
+$SecurityReviewJsonlName = "REVIEW_SECURITY.jsonl"
+$SecurityReviewLastName  = "REVIEW_SECURITY_LAST.md"
 
 $MasterJsonlName = "MASTER.jsonl"
 $MasterLastName  = "MASTER_LAST.md"
@@ -923,6 +1127,9 @@ $LocalHandoffFiles = $LocalHandoffFiles + @($LauncherFileName)
 # hashes it, so a Reviewer turn cannot rewrite the record review-run wrote before it.
 $VerifyRecordName = "VERIFY_LAST.json"
 $LocalHandoffFiles = $LocalHandoffFiles + @($VerifyRecordName)
+# v3.20.1: the security pass's captures, for the same reasons; the read-only boundary of the
+# first pass hashes them, and that of the second pass hashes the first pass's captures.
+$LocalHandoffFiles = $LocalHandoffFiles + @($SecurityReviewJsonlName, $SecurityReviewLastName)
 
 # --- v3.5.0: permission follows the ROLE, not the tool ---
 #
@@ -1049,6 +1256,30 @@ function ConvertFrom-GitStatusFields {
     return $files
 }
 
+# v3.20.1: the SOURCE paths of staged renames and copies, which ConvertFrom-GitStatusFields
+# discards on purpose. Only the task preset reads them: a file renamed out of a sensitive
+# area still changes that area (the commit deletes it there), so the old path must count.
+function ConvertFrom-GitStatusRenameSources {
+    param([string[]]$Fields)
+    $sources = [System.Collections.Generic.List[string]]::new()
+    $i = 0
+    while ($i -lt $Fields.Count) {
+        $entry = $Fields[$i]
+        $i++
+        if ($null -eq $entry -or $entry.Length -lt 4) { continue }
+        $x = $entry.Substring(0, 1)
+        $y = $entry.Substring(1, 1)
+        if (($x -eq "R") -or ($x -eq "C") -or ($y -eq "R") -or ($y -eq "C")) {
+            if ($i -lt $Fields.Count) {
+                $source = $Fields[$i]
+                if (-not [string]::IsNullOrEmpty($source) -and -not ($LocalHandoffFiles -contains $source)) { $sources.Add($source) }
+            }
+            $i++
+        }
+    }
+    return $sources
+}
+
 # Working tree state for the automation guards (cycle and loop).
 # Returns @{ Ok = git check succeeded; Files = non-exempt changed files (tracked + untracked) }.
 function Get-WorkingTreeState {
@@ -1157,7 +1388,7 @@ function Invoke-CredentialLeakGate {
 
     $scanNames = @(
         $ClaudeImplementerJsonlName, $ClaudeImplementerLastName, $ClaudeImplementerCommandName,
-        $ReviewJsonlName, $ReviewLastName, $MasterJsonlName, $MasterLastName,
+        $ReviewJsonlName, $ReviewLastName, $SecurityReviewJsonlName, $SecurityReviewLastName, $MasterJsonlName, $MasterLastName,
         "CODEX_REVIEW.jsonl", "CODEX_REVIEW_LAST.md", "CODEX_MASTER.jsonl", "CODEX_MASTER_LAST.md",
         "CLAUDE_IMPLEMENTER.jsonl", "CLAUDE_IMPLEMENTER_LAST.md", "CLAUDE_IMPLEMENTER_COMMAND.md",
         "HANDOFF_LOOP.log", "HANDOFF_BACKGROUND.log", "AI_HANDOFF.md", "NEXT_TURN.md"
@@ -2298,8 +2529,8 @@ function Read-Run {
 `$form.FormBorderStyle = 'SizableToolWindow'
 `$form.TopMost = `$true
 `$form.ShowInTaskbar = `$false
-`$form.ClientSize = New-Object System.Drawing.Size(360, 218)
-`$form.MinimumSize = New-Object System.Drawing.Size(330, 230)
+`$form.ClientSize = New-Object System.Drawing.Size(360, 244)
+`$form.MinimumSize = New-Object System.Drawing.Size(330, 256)
 `$form.BackColor = [System.Drawing.Color]::FromArgb(24, 24, 27)
 `$screen = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 `$form.StartPosition = 'Manual'
@@ -2391,6 +2622,90 @@ foreach (`$role in `$roleOrder) {
     `$y += 26
 }
 
+# v3.20.1: the task's depth level. The window reads it from 'handoff.ps1 preset' in a process
+# of its own every 15 seconds while no turn runs, so the window never waits on it, and changes it
+# through 'handoff.ps1 preset -Set'.
+# It holds no rule: the command says when the level is forced, and refuses what it must.
+`$depthName = New-Text 12 `$y 96 20 `$grey 9 ([System.Drawing.FontStyle]::Regular)
+`$depthName.Text = 'Depth'
+`$depthValue = New-Text 112 `$y 166 20 `$white 9 ([System.Drawing.FontStyle]::Regular)
+`$depthValue.Anchor = 'Top,Left,Right'
+`$depthValue.Text = '?'
+`$depthButton = New-Object System.Windows.Forms.Button
+`$depthButton.Text = 'change'
+`$depthButton.Size = New-Object System.Drawing.Size(62, 22)
+`$depthButton.Location = New-Object System.Drawing.Point(286, (`$y - 2))
+`$depthButton.Anchor = 'Top,Right'
+`$depthButton.FlatStyle = 'Flat'
+`$depthButton.ForeColor = `$white
+`$depthButton.BackColor = [System.Drawing.Color]::FromArgb(39, 39, 42)
+`$depthButton.Enabled = `$false
+`$script:depthLevel = ''
+`$script:depthForced = `$false
+`$script:depthQuery = `$null
+`$script:depthTask = `$null
+`$script:depthStarted = Get-Date
+`$script:depthLast = [datetime]::MinValue
+function Start-DepthQuery {
+    if (`$null -ne `$script:depthQuery) { return }
+    `$psi = New-Object System.Diagnostics.ProcessStartInfo
+    `$psi.FileName = 'powershell.exe'
+    `$psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + `$handoff + '" preset'
+    `$psi.WorkingDirectory = (Get-Location).Path
+    `$psi.UseShellExecute = `$false
+    `$psi.CreateNoWindow = `$true
+    `$psi.RedirectStandardOutput = `$true
+    `$psi.RedirectStandardError = `$true
+    # git status from the query must never hold the index lock another git command needs.
+    `$psi.EnvironmentVariables['GIT_OPTIONAL_LOCKS'] = '0'
+    try {
+        `$script:depthQuery = [System.Diagnostics.Process]::Start(`$psi)
+        `$script:depthTask = `$script:depthQuery.StandardOutput.ReadToEndAsync()
+        [void]`$script:depthQuery.StandardError.ReadToEndAsync()
+        `$script:depthStarted = Get-Date
+    } catch { `$script:depthQuery = `$null }
+}
+function Read-DepthQuery {
+    if (`$null -eq `$script:depthQuery) { return }
+    if (-not `$script:depthTask.IsCompleted) {
+        if (((Get-Date) - `$script:depthStarted).TotalSeconds -gt 30) {
+            try { `$script:depthQuery.Kill() } catch { }
+            `$script:depthQuery = `$null
+            `$script:depthLevel = ''
+            `$script:depthLast = Get-Date
+        }
+        return
+    }
+    `$text = [string]`$script:depthTask.Result
+    `$script:depthQuery = `$null
+    `$script:depthLast = Get-Date
+    `$script:depthLevel = ''
+    `$script:depthForced = `$false
+    foreach (`$line in (`$text -split "`r?`n")) {
+        if (`$line -match '^Task Preset:\s*(\S+)(.*)`$') {
+            `$script:depthLevel = `$Matches[1]
+            `$script:depthForced = (`$Matches[2] -match '^\s*\(required')
+        }
+    }
+}
+`$depthButton.Add_Click({
+    `$current = `$script:depthLevel
+    if (`$current -eq '' -or `$script:depthForced) { return }
+    `$next = if (`$current -eq 'critical') { 'standard' } else { 'critical' }
+    `$answer = [System.Windows.Forms.MessageBox]::Show(
+        ("Change the task's depth from " + `$current + " to " + `$next + "?"),
+        'HANDOFF', 'YesNo', 'Question')
+    if (`$answer -ne 'Yes') { return }
+    `$out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File `$handoff preset -Set `$next -Yes 2>&1 | Out-String
+    if (`$out -match 'preset: blocked') {
+        `$reason = (`$out -split "`r?`n" | Where-Object { `$_ -match 'Reason:' }) -join "`n"
+        [void][System.Windows.Forms.MessageBox]::Show(`$reason, 'HANDOFF - not changed', 'OK', 'Warning')
+    }
+    `$script:depthLast = [datetime]::MinValue
+})
+`$form.Controls.Add(`$depthName); `$form.Controls.Add(`$depthValue); `$form.Controls.Add(`$depthButton)
+`$y += 26
+
 `$hint = New-Text 12 (`$y + 6) 336 18 `$grey 8 ([System.Drawing.FontStyle]::Regular)
 `$hint.Anchor = 'Top,Left,Right'
 `$hint.Text = (Get-RuleHint)
@@ -2427,16 +2742,21 @@ foreach (`$role in `$roleOrder) {
     if (`$task.Length -gt 52) { `$task = `$task.Substring(0, 49) + '...' }
     `$taskLabel.Text = `$task
     `$run = Read-Run
+    Read-DepthQuery
+    if ((`$null -eq `$script:depthQuery) -and -not `$run.Alive -and (((Get-Date) - `$script:depthLast).TotalSeconds -ge 15)) { Start-DepthQuery }
+    `$depthValue.Text = if (`$script:depthLevel -eq '') { '?' } elseif (`$script:depthForced) { 'critical (required)' } else { `$script:depthLevel }
     if (`$run.Alive) {
         `$elapsed = (Get-Date).ToUniversalTime() - ([datetime]::Parse(`$run.StartedUtc).ToUniversalTime())
         `$runLabel.ForeColor = `$green
         `$runLabel.Text = `$run.Command + '  running  ' + ('{0:mm\:ss}' -f `$elapsed)
         foreach (`$role in `$roleOrder) { `$roleButtons[`$role].Enabled = `$false }
         `$setupButton.Enabled = `$false
+        `$depthButton.Enabled = `$false
         `$hint.Text = 'a turn is running - roles are locked'
     } else {
         foreach (`$role in `$roleOrder) { `$roleButtons[`$role].Enabled = `$true }
         `$setupButton.Enabled = `$true
+        `$depthButton.Enabled = ((`$script:depthLevel -ne '') -and -not `$script:depthForced)
         `$hint.Text = (Get-RuleHint)
         if (`$run.Finished) {
             if (`$run.ExitCode -eq '0') { `$runLabel.ForeColor = `$green; `$runLabel.Text = `$run.Command + '  finished  exit 0' }
@@ -2448,7 +2768,10 @@ foreach (`$role in `$roleOrder) {
     }
 })
 `$timer.Start()
-`$form.Add_FormClosed({ Remove-Item -LiteralPath `$uiMarker -Force -ErrorAction SilentlyContinue })
+`$form.Add_FormClosed({
+    if (`$null -ne `$script:depthQuery) { try { `$script:depthQuery.Kill() } catch { } }
+    Remove-Item -LiteralPath `$uiMarker -Force -ErrorAction SilentlyContinue
+})
 [void]`$form.ShowDialog()
 Remove-Item -LiteralPath `$PSCommandPath -Force -ErrorAction SilentlyContinue
 "@
@@ -3344,14 +3667,9 @@ function Invoke-TaskNext {
     $working = @(Get-Content -Encoding UTF8 -Path $HandoffFile)
     $compressed = Compress-HandoffForNextTask -Lines $working
     $working = $compressed.Lines
-    $statusBody = [System.Collections.Generic.List[string]]::new()
-    $statusBody.Add("- State: NEEDS_ANALYSIS")
-    $statusBody.Add("- Waiting For: Master")
-    $statusBody.Add("- Last Updated By: Task Next (local coordination via handoff.ps1 task-next)")
-    $statusBody.Add("- Last Updated At: $today")
-    $statusBody.Add("- Current Task: $taskText")
-    $statusBody.Add("- Model Profile: auto")
-    $statusResult = Set-HandoffSectionBody -Lines $working -Heading "Status" -NewBody $statusBody.ToArray()
+    # v3.20.1: a new task starts at standard and with no authorization (-NewTask).
+    $statusBody = New-HandoffStatusBody -StateValue "NEEDS_ANALYSIS" -WaitingForValue "Master" -UpdatedBy "Task Next (local coordination via handoff.ps1 task-next)" -UpdatedAt $today -Task $taskText -ProfileValue "auto" -NewTask
+    $statusResult = Set-HandoffSectionBody -Lines $working -Heading "Status" -NewBody $statusBody
     if (-not $statusResult.Ok) {
         Write-Host "task-next: blocked. AI_HANDOFF.md has no '## Status' section to rewrite. Nothing was changed."
         exit 1
@@ -4419,6 +4737,12 @@ try {
     # because this function writes them itself, after the boundary has been checked.
     $boundaryExclude = @($ReviewJsonlName, $ReviewLastName, $MasterJsonlName, $MasterLastName,
                          $LegacyReviewJsonlName, $LegacyReviewLastName, $LegacyMasterJsonlName, $LegacyMasterLastName)
+    # v3.20.1: the security pass writes its own captures, and the first pass's captures and
+    # harness record are evidence it must not touch, so they are inside its boundary.
+    if ((Split-Path -Leaf $LastPath) -ceq $SecurityReviewLastName) {
+        $boundaryExclude = @($SecurityReviewJsonlName, $SecurityReviewLastName, $MasterJsonlName, $MasterLastName,
+                             $LegacyMasterJsonlName, $LegacyMasterLastName)
+    }
     # v3.20.0: a verify started in another terminal after this command began (during
     # review-run's checks, or between two loop turns) holds the run marker and rewrites
     # VERIFY_LAST.json. Both are inside the boundary, so the turn would be reported as having
@@ -5159,6 +5483,8 @@ function Invoke-UserNext {
     }
 
     if ($State -eq "REVIEW_DONE" -and $WaitingFor -eq "User") {
+        $userNextBlockCritical = Get-CriticalCommitBlock
+        if ($userNextBlockCritical -ne "") { Write-CriticalCommitBlock -Reason $userNextBlockCritical; return }
         $userNextBlock = Get-SingleVendorCommitBlock
         if ($userNextBlock -ne "") { Write-SingleVendorCommitBlock -Reason $userNextBlock; return }
         Write-Host "Do this next: approve the guarded local commit if you are satisfied with the review."
@@ -5211,6 +5537,13 @@ function Invoke-Work {
     Write-Host "State:        $State"
     Write-Host "Waiting For:  $WaitingFor"
     Write-Host "Current Task: $CurrentTask"
+    # v3.20.1: the level, and for a critical task where its two review passes stand.
+    $workPreset = Get-TaskPresetState
+    Write-Host "Task Preset:  $($workPreset.Display)"
+    if ($workPreset.Ok -and $workPreset.Effective -eq "critical") {
+        Write-Host "              $(Get-CriticalReviewProgressLine -Files @(Get-ReleaseChangedFiles))"
+        Write-Host "              A critical task needs two reviews through review-run: code, then security."
+    }
     Write-BackgroundStatusLine
     Write-PushReminder
     Write-VerifierStatusLine
@@ -5253,6 +5586,8 @@ function Invoke-Work {
     }
 
     if ($State -eq "REVIEW_DONE" -and $WaitingFor -eq "User") {
+        $workCommitBlockCritical = Get-CriticalCommitBlock
+        if ($workCommitBlockCritical -ne "") { Write-CriticalCommitBlock -Reason $workCommitBlockCritical; return }
         $workCommitBlock = Get-SingleVendorCommitBlock
         if ($workCommitBlock -ne "") { Write-SingleVendorCommitBlock -Reason $workCommitBlock; return }
         Write-Host "Next action: approve the guarded local commit if you are satisfied with the review."
@@ -5314,7 +5649,7 @@ function Invoke-Work {
                     Write-Host "  $($workAdapter.NextStep)"
                     Write-Host ""
                     Write-Host "Each command asks for confirmation (or takes -Yes) and writes its own local evidence."
-                    if ($role -eq "Reviewer" -and (Test-SingleVendorReview -Reviewer $Binding.Reviewer -Implementer $Binding.Implementer)) {
+                    if ($role -eq "Reviewer" -and ((Test-SingleVendorReview -Reviewer $Binding.Reviewer -Implementer $Binding.Implementer) -or ($workPreset.Effective -eq "critical"))) {
                         # v3.17.0: a manual review would not count, so do not offer one as an equal path.
                         Write-Host "A review taken by hand in $actor will not count: commit-check accepts only the review-run verdict."
                     } else {
@@ -6006,7 +6341,16 @@ function Invoke-Status {
     # adapters is gated while setup is pending, so it is not offered then.
     if (-not $SetupState.Pending) { Write-Host "Adapters:     run 'handoff.ps1 adapters' for callable/manual automation status" }
     $statusCommitBlock = Get-SingleVendorCommitBlock
-    if ($statusCommitBlock -ne "") {
+    # v3.20.1: the level, and for a critical task where its two review passes stand.
+    $statusPreset = Get-TaskPresetState
+    Write-Host "Task Preset:  $($statusPreset.Display)"
+    if ($statusPreset.Ok -and $statusPreset.Effective -eq "critical") {
+        Write-Host "              $(Get-CriticalReviewProgressLine -Files @(Get-ReleaseChangedFiles))"
+    }
+    $statusCriticalBlock = Get-CriticalCommitBlock
+    if ($statusCriticalBlock -ne "") {
+        Write-Host "Commit:       Blocked - commit-check refuses this REVIEW_DONE until the task's level is satisfied. $statusCriticalBlock"
+    } elseif ($statusCommitBlock -ne "") {
         Write-Host "Commit:       Blocked - commit-check refuses this single-vendor REVIEW_DONE. $statusCommitBlock"
     } else {
         Write-Host "Commit:       $CommitStatus"
@@ -6030,6 +6374,104 @@ function Invoke-Status {
     }
     Write-BackgroundStatusLine
     Write-PushReminder
+    Write-Host ""
+}
+
+# --- v3.20.1: preset - show or set the task's depth level ---
+#
+# Without -Set it reads and writes nothing. With -Set it rewrites the Status section through
+# the one builder and nothing else. It refuses a value it does not know, a change while a turn
+# runs, and a lower level while the task touches a sensitive area. The roles window runs this
+# command for its Depth row and holds no rule of its own.
+function Invoke-Preset {
+    $presetState = Get-TaskPresetState
+    if (-not $ScriptBoundParameters.ContainsKey('Set')) {
+        Write-Host ""
+        Write-Host "Task Preset: $($presetState.Display)"
+        Write-Host "  Declared:    $(if ($presetState.Declared) { $presetState.DeclaredValue } else { 'no line (standard)' })"
+        if ($presetState.Required) {
+            Write-Host "  Required:    critical, because the task touches: $([string]::Join(', ', $presetState.Reasons))"
+            Write-Host "               It cannot be lowered while that is so."
+        }
+        if ($presetState.Ok -and $presetState.Effective -eq "critical") {
+            Write-Host "  Reviews:     $(Get-CriticalReviewProgressLine -Files @(Get-ReleaseChangedFiles))"
+            Write-Host "  Rule:        two reviews through review-run and review-apply: the code review, then a security"
+            Write-Host "               review. A review taken by hand does not count. Commit and release need both."
+        } elseif ($presetState.Ok) {
+            Write-Host "  Rule:        one review, as always. Raise it with: .\scripts\handoff.ps1 preset -Set critical"
+        }
+        Write-Host ""
+        if (-not $presetState.Ok) { exit 1 }
+        return
+    }
+    $wanted = ([string]$Set).Trim().ToLowerInvariant()
+    if ($TaskPresetValues -notcontains $wanted) {
+        Write-Host ""
+        Write-Host "preset: blocked."
+        Write-Host "Reason:      -Set must be standard or critical (got: '$Set')."
+        Write-Host "Nothing was changed."
+        Write-Host ""
+        exit 1
+    }
+    if (Test-TurnRunning) {
+        Write-Host ""
+        Write-Host "preset: blocked."
+        Write-Host "Reason:      a turn is running in this project. Change the level when it has finished."
+        Write-Host "Nothing was changed."
+        Write-Host ""
+        exit 1
+    }
+    if ($wanted -eq "standard" -and $presetState.Required) {
+        Write-Host ""
+        Write-Host "preset: blocked."
+        Write-Host "Reason:      this task touches $([string]::Join(', ', $presetState.Reasons)). A task that touches a sensitive area is critical, and nothing lowers it while that is so."
+        Write-Host "Nothing was changed."
+        Write-Host ""
+        exit 1
+    }
+    if ($presetState.Ok -and $presetState.DeclaredValue -eq $wanted -and ($presetState.Declared -or $wanted -eq "standard")) {
+        Write-Host ""
+        Write-Host "preset: the task is already $wanted$(if (-not $presetState.Declared) { ' (no line means standard)' }). Nothing to change."
+        Write-Host ""
+        return
+    }
+    Write-Host ""
+    Write-Host "Changing the task's depth level."
+    Write-Host "  Task:        $CurrentTask ($State)"
+    Write-Host "  From:        $($presetState.Display)"
+    Write-Host "  To:          $wanted"
+    if ($wanted -eq "critical") {
+        Write-Host "  Means:       two reviews through review-run: the code review, then a security review."
+        if ($State -eq "REVIEW_DONE") {
+            Write-Host "               This task is at REVIEW_DONE; commit-check will refuse it until both passes are done."
+        }
+    }
+    Write-Host "  Changes:     the Task Preset line in the Status section of AI_HANDOFF.md."
+    Write-Host "  Never:       no git, deploy, database or secret action; no turn is started."
+    Write-Host ""
+    if ($Yes) {
+        Write-Host "Confirmation: -Yes supplied; applying without an interactive prompt."
+    } else {
+        $confirm = Read-Host 'Type "yes" to change the level, or press Enter to cancel'
+        if ($null -eq $confirm -or $confirm.Trim() -ne "yes") {
+            Write-Host "Cancelled."
+            exit 2
+        }
+    }
+    $cur = @(Get-Content -Encoding UTF8 -Path $HandoffFile)
+    $date = (Get-Date).ToString("yyyy-MM-dd")
+    $statusBody = New-HandoffStatusBody -StateValue $State -WaitingForValue $WaitingFor -UpdatedBy "User (handoff.ps1 preset)" -UpdatedAt $date -Task $CurrentTask -ProfileValue $HandoffModelProfile -FromLines $cur -TaskPreset $wanted
+    $result = Set-HandoffSectionBody -Lines $cur -Heading "Status" -NewBody $statusBody
+    if (-not $result.Ok) {
+        Write-Host "preset: blocked. AI_HANDOFF.md has no '## Status' section to rewrite. Nothing was changed."
+        exit 1
+    }
+    Set-Content -Path $HandoffFile -Value ($result.Lines -join "`n") -Encoding utf8 -ErrorAction Stop
+    $script:Lines = @(Get-Content -Encoding UTF8 -Path $HandoffFile)
+    $after = Get-TaskPresetState
+    Write-Host "preset: applied."
+    Write-Host "Task Preset: $($after.Display)"
+    Write-Host "No turn was started and no git action was run."
     Write-Host ""
 }
 
@@ -6266,16 +6708,13 @@ function Invoke-Start {
             if ($tree.Ok -and $tree.Files.Count -eq 0) {
                 $date = (Get-Date).ToString("yyyy-MM-dd")
                 $taskLine = ($Request -replace '[\r\n]+', ' ').Trim()
+                # v3.20.1: the Status section comes from the one builder; a new task starts at standard.
+                $startStatus = (New-HandoffStatusBody -StateValue "NEEDS_ANALYSIS" -WaitingForValue "Master" -UpdatedBy "User" -UpdatedAt $date -Task $taskLine -ProfileValue "auto" -NewTask) -join "`r`n"
                 $handoffContent = @"
 # AI Handoff
 
 ## Status
-- State: NEEDS_ANALYSIS
-- Waiting For: Master
-- Last Updated By: User
-- Last Updated At: $date
-- Current Task: $taskLine
-- Model Profile: auto
+$startStatus
 
 ## Last Update
 - Actor: User
@@ -6717,14 +7156,31 @@ function Get-ReleasePlan {
         $ok = $false
         $errors.Add("Release audit invariant violation: actual Reviewer must not equal actual Implementer.")
     }
+    # v3.20.1: the level. A broken declaration refuses; a critical task needs both review
+    # passes from the harness, approved and applied for the bytes on disk, under either
+    # review rule. For a single-vendor critical task that check covers the code pass too.
+    $presetState = Get-TaskPresetState -GitFiles $(if ($gitState.Ok) { @($gitState.Files) } else { @() })
+    $critical = ($presetState.Ok -and $presetState.Effective -eq "critical")
+    if (-not $presetState.Ok) {
+        $ok = $false
+        $errors.Add($presetState.Error)
+    }
     if ($singleVendor) {
         foreach ($actorError in (Get-SingleVendorActorErrors -TaskActors $taskActors)) {
             $ok = $false
             $errors.Add($actorError)
         }
+        if (-not $critical) {
         foreach ($evidenceError in (Test-HarnessReviewEvidence -Files @($releaseFiles) -RequireApproved -RequireApplied)) {
             $ok = $false
             $errors.Add($evidenceError)
+        }
+        }
+    }
+    if ($critical) {
+        foreach ($criticalError in (Get-CriticalReviewErrors -Files @($releaseFiles))) {
+            $ok = $false
+            $errors.Add($criticalError)
         }
     }
     if (-not $gitState.Ok) {
@@ -6788,6 +7244,8 @@ function Get-ReleasePlan {
         Package = $package
         ReleaseFromHead = $releaseFromHead
         SingleVendor = $singleVendor
+        Preset = $presetState
+        Critical = $critical
     }
 }
 
@@ -6819,14 +7277,31 @@ function Get-CommitPlan {
         $ok = $false
         $errors.Add("Commit audit invariant violation: actual Reviewer must not equal actual Implementer.")
     }
+    # v3.20.1: the level. A broken declaration refuses; a critical task needs both review
+    # passes from the harness, approved and applied for the bytes on disk, under either
+    # review rule. For a single-vendor critical task that check covers the code pass too.
+    $presetState = Get-TaskPresetState -GitFiles $(if ($gitState.Ok) { @($gitState.Files) } else { @() })
+    $critical = ($presetState.Ok -and $presetState.Effective -eq "critical")
+    if (-not $presetState.Ok) {
+        $ok = $false
+        $errors.Add($presetState.Error)
+    }
     if ($singleVendor) {
         foreach ($actorError in (Get-SingleVendorActorErrors -TaskActors $taskActors)) {
             $ok = $false
             $errors.Add($actorError)
         }
+        if (-not $critical) {
         foreach ($evidenceError in (Test-HarnessReviewEvidence -Files @($commitFiles) -RequireApproved -RequireApplied)) {
             $ok = $false
             $errors.Add($evidenceError)
+        }
+        }
+    }
+    if ($critical) {
+        foreach ($criticalError in (Get-CriticalReviewErrors -Files @($commitFiles))) {
+            $ok = $false
+            $errors.Add($criticalError)
         }
     }
     if (-not $gitState.Ok) {
@@ -6853,6 +7328,8 @@ function Get-CommitPlan {
         GitFiles = $gitState.Files
         TaskActors = $taskActors
         SingleVendor = $singleVendor
+        Preset = $presetState
+        Critical = $critical
     }
 }
 
@@ -6872,6 +7349,9 @@ function Show-CommitPlan {
     if ($Plan.SingleVendor) {
         Write-Host "Review:                     $(Get-SingleVendorReviewLine -Tool $Binding.Reviewer)"
     }
+    # v3.20.1: the level, and for a critical task where its two review passes stand.
+    Write-Host "Task Preset:                $($Plan.Preset.Display)"
+    if ($Plan.Critical) { Write-Host "Critical review:            $(Get-CriticalReviewProgressLine -Files @($Plan.CommitFiles))" }
     # v3.20.0: shown, never decided on. The plan's Ok and every exit code stay as they were.
     Write-VerifierStatusLine
     Write-Host ""
@@ -6969,6 +7449,9 @@ function Show-ReleasePlan {
     if ($Plan.SingleVendor) {
         Write-Host "Review:                     $(Get-SingleVendorReviewLine -Tool $Binding.Reviewer)"
     }
+    # v3.20.1: the level, and for a critical task where its two review passes stand.
+    Write-Host "Task Preset:                $($Plan.Preset.Display)"
+    if ($Plan.Critical) { Write-Host "Critical review:            $(Get-CriticalReviewProgressLine -Files @($Plan.ReleaseFiles))" }
     Write-Host ""
 
     Write-Host "Files from AI_HANDOFF.md Changed Files (local coordination files excluded):"
@@ -7324,16 +7807,13 @@ function New-NextHandoffContent {
     if ($supersededTasks.Count -gt 0) {
         $supersededLine = "`n- Bundled superseded task(s): $([string]::Join('; ', $supersededTasks))."
     }
+    # v3.20.1: the Status section comes from the one builder; a new task starts at standard.
+    $nextStatus = (New-HandoffStatusBody -StateValue "NEEDS_ANALYSIS" -WaitingForValue "Master" -UpdatedBy "Sequence Advance" -UpdatedAt $date -Task $nextTask -ProfileValue "auto" -NewTask) -join "`r`n"
     $content = @"
 # AI Handoff
 
 ## Status
-- State: NEEDS_ANALYSIS
-- Waiting For: Master
-- Last Updated By: Sequence Advance
-- Last Updated At: $date
-- Current Task: $nextTask
-- Model Profile: auto
+$nextStatus
 
 ## Last Update
 - Actor: Sequence Advance (local coordination via handoff.ps1 sequence-advance)
@@ -7598,8 +8078,23 @@ function Get-ReviewPlan {
         $ok = $false
         $errors.Add("AI_HANDOFF.md '## Last Update' does not record who took the turn that produced these changes. Add '- Actor: <tool> (<role>)' naming who actually did the work - including yourself, if you did it. Independent review starts with knowing who to be independent of.")
     }
+    # v3.20.1: the task's level. A broken declaration refuses the review. A critical task's
+    # pass is read off the evidence: the security pass follows an applied, approved code pass
+    # whose record still matches the bytes on disk.
+    $presetState = Get-TaskPresetState -GitFiles $(if ($gitState.Ok) { @($gitState.Files) } else { @() })
+    if (-not $presetState.Ok) {
+        $ok = $false
+        $errors.Add($presetState.Error)
+    }
+    $critical = ($presetState.Ok -and $presetState.Effective -eq "critical")
+    $reviewPass = "code"
+    if ($critical -and $reviewFiles.Count -gt 0) { $reviewPass = Get-CriticalReviewStage -Files @($reviewFiles) }
     $lastTurnActor = Get-LastUpdateActorTool
-    if ($singleVendor) {
+    if ($singleVendor -and $reviewPass -eq "security") {
+        # v3.20.1: the security pass follows the code pass's review-apply record, not an
+        # Implementer record; the code pass already required one, and its harness record
+        # shows the bytes have not changed since.
+    } elseif ($singleVendor) {
         # v3.17.0: one tool holds Implementer and Reviewer, so the tool name cannot tell an
         # Implementer turn from a Master that did the work itself. A review may proceed only
         # after an Implementer record: an Actor line naming the Implementer role (tool name
@@ -7680,6 +8175,9 @@ function Get-ReviewPlan {
         ReviewerIsCodex = $reviewerIsCodex
         Cli = $cli
         SingleVendor = $singleVendor
+        Preset = $presetState
+        Critical = ($critical -and -not $planMode)
+        ReviewPass = $(if ($planMode) { "code" } else { $reviewPass })
     }
 }
 
@@ -7698,6 +8196,17 @@ function Show-ReviewPlan {
     if ($Plan.SingleVendor) {
         Write-Host "Review:              $(Get-SingleVendorReviewLine -Tool $Plan.BoundReviewer)"
     }
+    # v3.20.1: shown only when it changes the review: a critical task, or a broken line.
+    if (-not $Plan.Preset.Ok) {
+        Write-Host "Task Preset:         $($Plan.Preset.Display)"
+    } elseif ($Plan.Critical) {
+        Write-Host "Task Preset:         $($Plan.Preset.Display)"
+        if ($Plan.ReviewPass -eq "security") {
+            Write-Host "Review pass:         2 of 2 - the SECURITY review. The code pass is approved and applied for these bytes."
+        } else {
+            Write-Host "Review pass:         1 of 2 - the code review. A critical task then needs a security review (a second review-run)."
+        }
+    }
     Write-Host ""
     Write-Host "Files to review (from AI_HANDOFF.md Changed Files; local coordination files excluded):"
     if ($Plan.ReviewFiles.Count -eq 0) { Write-Host "  (none)" } else { foreach ($f in $Plan.ReviewFiles) { Write-Host "  $f" } }
@@ -7711,16 +8220,22 @@ function Show-ReviewPlan {
     }
     Write-Host ""
     Write-Host "Read-only invocation shape (review-run, after explicit confirmation):"
+    $previewLastName = if ($Plan.ReviewPass -eq "security") { $SecurityReviewLastName } else { $ReviewLastName }
     if ($Plan.ReviewerIsCodex) {
-        Write-Host "  codex exec$(Get-CodexModelDisplay) --cd `"$repoRoot`" --sandbox read-only --ephemeral --json --output-last-message `"$ReviewLastName`" -   (review prompt via stdin)"
+        Write-Host "  codex exec$(Get-CodexModelDisplay) --cd `"$repoRoot`" --sandbox read-only --ephemeral --json --output-last-message `"$previewLastName`" -   (review prompt via stdin)"
         Write-Host "  Codex model: $($script:ModelSelection.CodexModel) (profile $($script:ModelSelection.CodexEffectiveProfile); $($script:ModelSelection.CodexSource))"
         Write-Host "  Codex effort: $($script:ModelSelection.CodexEffort) ($($script:ModelSelection.CodexEffortSource))"
     } else {
-        Write-Host "  npx --yes @anthropic-ai/claude-code --safe-mode --disallowed-tools `"Bash,Edit,Write,NotebookEdit`" -p `"<review prompt>`" --output-format text   (final message captured to $ReviewLastName)"
+        Write-Host "  npx --yes @anthropic-ai/claude-code --safe-mode --disallowed-tools `"Bash,Edit,Write,NotebookEdit`" -p `"<review prompt>`" --output-format text   (final message captured to $previewLastName)"
     }
     Write-Host "Captured artifacts (local, gitignored, never committed):"
+    if ($Plan.ReviewPass -eq "security") {
+        Write-Host "  $SecurityReviewJsonlName  (event log)"
+        Write-Host "  $SecurityReviewLastName  (Reviewer final message)"
+    } else {
     Write-Host "  $ReviewJsonlName  (event log)"
     Write-Host "  $ReviewLastName  (Reviewer final message)"
+    }
     Write-Host ""
     if ($Plan.ReviewerIsCodex) {
         Write-Host "Safety: read-only sandbox; no --ask-for-approval; no --dangerously-bypass-approvals-and-sandbox;"
@@ -8815,7 +9330,8 @@ function Write-HarnessReviewEvidence {
 # writes it into Last Update; commit and release compare it, so the applied verdict is tied
 # to one specific review-run even when two captures happen to have identical bytes.
 function Get-HarnessReviewEvidenceLineHash {
-    $path = Join-Path (Get-Location) $ReviewJsonlName
+    param([string]$JsonlName = $ReviewJsonlName)
+    $path = Join-Path (Get-Location) $JsonlName
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return "" }
     $found = @(Get-Content -Encoding UTF8 -LiteralPath $path | Where-Object { $_ -match $HarnessReviewEvidencePattern })
     if ($found.Count -ne 1) { return "" }
@@ -8823,8 +9339,9 @@ function Get-HarnessReviewEvidenceLineHash {
 }
 
 function Get-HarnessReviewEvidenceRecords {
+    param([string]$JsonlName = $ReviewJsonlName)
     $records = [System.Collections.Generic.List[object]]::new()
-    $path = Join-Path (Get-Location) $ReviewJsonlName
+    $path = Join-Path (Get-Location) $JsonlName
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return ,$records }
     foreach ($line in (Get-Content -Encoding UTF8 -LiteralPath $path)) {
         if ($line -notmatch $HarnessReviewEvidencePattern) { continue }
@@ -8840,13 +9357,31 @@ function Get-HarnessReviewEvidenceRecords {
 # Returns the list of reasons the current task's single-vendor verdict cannot be relied on;
 # an empty list means it can. -Kind and -Files describe what the record must cover:
 # a code review of Changed Files, or (review-apply of a plan) a plan review of AI_HANDOFF.md.
+# v3.20.1: -Pass security reads the second pass of a critical task instead: its own capture,
+# its own record (kind security), and its own two lines in the review-apply record. -Prefix
+# names the rule in each reason; the default keeps every v3.20.0 message as it was.
 function Test-HarnessReviewEvidence {
-    param([string]$Kind = "code", [string[]]$Files = @(), [switch]$RequireApproved, [switch]$RequireApplied)
+    param([string]$Kind = "code", [string[]]$Files = @(), [switch]$RequireApproved, [switch]$RequireApplied, [string]$Pass = "code", [string]$Prefix = "Single-vendor review")
     $errors = [System.Collections.Generic.List[string]]::new()
-    $prefix = "Single-vendor review"
-    $lastPath = Join-Path (Get-Location) $ReviewLastName
+    $prefix = $Prefix
+    $lastName = $ReviewLastName
+    $jsonlName = $ReviewJsonlName
+    $captureLabel = "Capture SHA-256"
+    $recordLabel = "Harness Record SHA-256"
+    if ($Pass -eq "security") {
+        $Kind = "security"
+        $lastName = $SecurityReviewLastName
+        $jsonlName = $SecurityReviewJsonlName
+        $captureLabel = "Security Capture SHA-256"
+        $recordLabel = "Security Harness Record SHA-256"
+    }
+    $lastPath = Join-Path (Get-Location) $lastName
     if (-not (Test-Path -LiteralPath $lastPath -PathType Leaf)) {
-        $errors.Add("${prefix}: there is no harness review capture ($ReviewLastName). With one tool in both roles only a verdict from 'handoff.ps1 review-run' followed by 'review-apply' counts; a review taken by hand in a chat window cannot show that the Reviewer had a clean context.")
+        if ($Pass -eq "security") {
+            $errors.Add("${prefix}: there is no harness capture of the security review ($lastName). A critical task counts only with both review passes from 'handoff.ps1 review-run' followed by 'review-apply'; the second pass is the security review.")
+        } else {
+            $errors.Add("${prefix}: there is no harness review capture ($lastName). With one tool in both roles only a verdict from 'handoff.ps1 review-run' followed by 'review-apply' counts; a review taken by hand in a chat window cannot show that the Reviewer had a clean context.")
+        }
         return ,$errors
     }
     if ($RequireApproved) {
@@ -8861,37 +9396,39 @@ function Test-HarnessReviewEvidence {
         $errors.Add("${prefix}: AI_HANDOFF.md Last Update is not the record review-apply writes, so REVIEW_DONE was not set by review-apply. Run 'handoff.ps1 review-run' and then 'handoff.ps1 review-apply'.")
     } elseif ($RequireApplied) {
         $appliedCapture = ""
+        $capturePattern = '^-\s*' + [regex]::Escape($captureLabel) + ':\s*([0-9a-fA-F]{64})\s*$'
         foreach ($line in (Get-SectionLines -Lines $Lines -Heading "Last Update")) {
-            if ($line -match '^-\s*Capture SHA-256:\s*([0-9a-fA-F]{64})\s*$') { $appliedCapture = $Matches[1].ToLowerInvariant() }
+            if ($line -match $capturePattern) { $appliedCapture = $Matches[1].ToLowerInvariant() }
         }
-        $currentCapture = Get-ReviewFileHash -RelativePath $ReviewLastName
+        $currentCapture = Get-ReviewFileHash -RelativePath $lastName
         if ($appliedCapture -eq "") {
             $errors.Add("${prefix}: the review-apply record in AI_HANDOFF.md names no capture SHA-256, so it cannot be tied to the current verdict. Run 'handoff.ps1 review-apply' for this capture.")
         } elseif ($appliedCapture -ne $currentCapture) {
-            $errors.Add("${prefix}: the review-apply record names capture $appliedCapture, but the current $ReviewLastName is $currentCapture. REVIEW_DONE was applied from a different review (for example a plan review); apply this verdict with 'handoff.ps1 review-apply'.")
+            $errors.Add("${prefix}: the review-apply record names capture $appliedCapture, but the current $lastName is $currentCapture. REVIEW_DONE was applied from a different review (for example a plan review); apply this verdict with 'handoff.ps1 review-apply'.")
         } else {
             $appliedRecord = ""
+            $recordPattern = '^-\s*' + [regex]::Escape($recordLabel) + ':\s*([0-9a-fA-F]{64})\s*$'
             foreach ($line in (Get-SectionLines -Lines $Lines -Heading "Last Update")) {
-                if ($line -match '^-\s*Harness Record SHA-256:\s*([0-9a-fA-F]{64})\s*$') { $appliedRecord = $Matches[1].ToLowerInvariant() }
+                if ($line -match $recordPattern) { $appliedRecord = $Matches[1].ToLowerInvariant() }
             }
-            $currentRecord = Get-HarnessReviewEvidenceLineHash
+            $currentRecord = Get-HarnessReviewEvidenceLineHash -JsonlName $jsonlName
             if ($appliedRecord -eq "" -or $appliedRecord -ne $currentRecord) {
-                $errors.Add("${prefix}: the review-apply record does not name the current harness record in $ReviewJsonlName, so REVIEW_DONE was applied from a different review (for example a plan review); apply this verdict with 'handoff.ps1 review-apply'.")
+                $errors.Add("${prefix}: the review-apply record does not name the current harness record in $jsonlName, so REVIEW_DONE was applied from a different review (for example a plan review); apply this verdict with 'handoff.ps1 review-apply'.")
             }
         }
     }
-    $records = Get-HarnessReviewEvidenceRecords
+    $records = Get-HarnessReviewEvidenceRecords -JsonlName $jsonlName
     if ($records.Count -eq 0) {
-        $errors.Add("${prefix}: $ReviewJsonlName carries no harness evidence record. review-run writes one after the Reviewer's own read-only process has finished; without it the verdict cannot be tied to that run. Run 'handoff.ps1 review-run'.")
+        $errors.Add("${prefix}: $jsonlName carries no harness evidence record. review-run writes one after the Reviewer's own read-only process has finished; without it the verdict cannot be tied to that run. Run 'handoff.ps1 review-run'.")
         return ,$errors
     }
     if ($records.Count -gt 1) {
-        $errors.Add("${prefix}: $ReviewJsonlName carries $($records.Count) harness evidence records, and one review-run writes exactly one. Run 'handoff.ps1 review-run' again.")
+        $errors.Add("${prefix}: $jsonlName carries $($records.Count) harness evidence records, and one review-run writes exactly one. Run 'handoff.ps1 review-run' again.")
         return ,$errors
     }
     $record = $records[0]
     if ($record -is [string] -or $null -eq $record.task -or $null -eq $record.capture) {
-        $errors.Add("${prefix}: the harness evidence record in $ReviewJsonlName is malformed. Run 'handoff.ps1 review-run' again.")
+        $errors.Add("${prefix}: the harness evidence record in $jsonlName is malformed. Run 'handoff.ps1 review-run' again.")
         return ,$errors
     }
     if ([string]$record.task -cne $CurrentTask) {
@@ -8903,9 +9440,9 @@ function Test-HarnessReviewEvidence {
     if (-not (Test-SameToolIdentity -First ([string]$record.reviewer) -Second $Binding.Reviewer)) {
         $errors.Add("${prefix}: the harness evidence names Reviewer '$($record.reviewer)', not the bound Reviewer '$($Binding.Reviewer)'.")
     }
-    $captureNow = Get-ReviewFileHash -RelativePath $ReviewLastName
+    $captureNow = Get-ReviewFileHash -RelativePath $lastName
     if ([string]$record.capture -ne $captureNow) {
-        $errors.Add("${prefix}: $ReviewLastName changed after review-run captured it (recorded $($record.capture), now $captureNow). A capture edited by hand is not the harness verdict.")
+        $errors.Add("${prefix}: $lastName changed after review-run captured it (recorded $($record.capture), now $captureNow). A capture edited by hand is not the harness verdict.")
     }
     $recorded = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
     foreach ($entry in @($record.files)) {
@@ -8925,6 +9462,55 @@ function Test-HarnessReviewEvidence {
         }
     }
     return ,$errors
+}
+
+# --- v3.20.1: a critical task's two review passes ---
+#
+# Pass 1 is the code review; pass 2 is a security review with its own prompt and its own
+# captures. Each pass leaves a harness record bound to the bytes it read, as fresh-context
+# evidence does, whatever the review rule: a REVIEW_DONE typed in a chat window does not
+# count for a critical task. No state and no field records which pass is next. It is read
+# off the evidence: when pass 1 is approved, applied and still matches the bytes on disk,
+# the next pass is the security pass; otherwise it is the code pass, so a rejection in either
+# pass, or any change to the files, starts both passes again.
+function Get-CriticalReviewPrefix {
+    param([string]$Pass)
+    if ($Pass -eq "security") { return "Critical task, review pass 2 of 2 (security)" }
+    return "Critical task, review pass 1 of 2 (code)"
+}
+
+function Get-CriticalReviewStage {
+    param([string[]]$Files)
+    $codeErrors = Test-HarnessReviewEvidence -Pass "code" -Files @($Files) -RequireApproved -RequireApplied -Prefix (Get-CriticalReviewPrefix -Pass "code")
+    if ($codeErrors.Count -eq 0) { return "security" }
+    return "code"
+}
+
+# Every reason a critical task's commit or release must wait; empty when both passes count.
+function Get-CriticalReviewErrors {
+    param([string[]]$Files)
+    $errors = [System.Collections.Generic.List[string]]::new()
+    foreach ($pass in @("code", "security")) {
+        foreach ($e in (Test-HarnessReviewEvidence -Pass $pass -Files @($Files) -RequireApproved -RequireApplied -Prefix (Get-CriticalReviewPrefix -Pass $pass))) { $errors.Add($e) }
+    }
+    return ,$errors
+}
+
+# What status, work, the commit plan and preset say about a critical task's passes.
+function Get-CriticalReviewProgressLine {
+    param([string[]]$Files)
+    $records = @()
+    foreach ($pair in @(@{ Name = "code"; Jsonl = $ReviewJsonlName }, @{ Name = "security"; Jsonl = $SecurityReviewJsonlName })) {
+        $found = Get-HarnessReviewEvidenceRecords -JsonlName $pair.Jsonl
+        if ($found.Count -gt 0) { $records += $pair.Name }
+    }
+    $recordText = if ($records.Count -eq 0) { "no harness record yet" } else { "harness records present: " + ($records -join ", ") }
+    if ((Get-CriticalReviewErrors -Files @($Files)).Count -eq 0) {
+        return "both passes approved for these bytes ($recordText)"
+    }
+    $next = Get-CriticalReviewStage -Files @($Files)
+    $nextText = if ($next -eq "security") { "pass 2 of 2, the security review" } else { "pass 1 of 2, the code review" }
+    return "next review: $nextText ($recordText)"
 }
 
 function Invoke-ReviewRun {
@@ -8990,6 +9576,22 @@ function Invoke-ReviewRun {
     $repoRoot = (Get-Location).Path
     $jsonlPath = Join-Path $repoRoot $ReviewJsonlName
     $lastPath  = Join-Path $repoRoot $ReviewLastName
+    # v3.20.1: the security pass of a critical task captures to its own files.
+    $securityPass = ($plan.Critical -and $plan.ReviewPass -eq "security")
+    if ($securityPass) {
+        $jsonlPath = Join-Path $repoRoot $SecurityReviewJsonlName
+        $lastPath  = Join-Path $repoRoot $SecurityReviewLastName
+    }
+    if ($plan.Critical) {
+        Write-Host ""
+        Write-Host "CRITICAL TASK: $($plan.Preset.Display)"
+        if ($securityPass) {
+            Write-Host "This is review pass 2 of 2, the security review. Its verdict is captured to $SecurityReviewLastName."
+        } else {
+            Write-Host "This is review pass 1 of 2, the code review. After review-apply approves it, the task stays"
+            Write-Host "READY_FOR_REVIEW and the next review-run is the security review. Commit needs both."
+        }
+    }
 
     Write-Host ""
     Write-Host "WARNING: This invokes the Codex CLI in a read-only sandbox to review the files above."
@@ -9054,6 +9656,36 @@ function Invoke-ReviewRun {
             "Line 3 must be 'TASK: ' followed by the Current Task value copied verbatim from the Status section of AI_HANDOFF.md. " +
             "Line 4 must be 'REASON: ' followed by a single concise one-line reason. " +
             "Do not write the word VERDICT, REVIEWER, TASK, or REASON at the start of any earlier line."
+    } elseif ($securityPass) {
+        # v3.20.1: pass 2 of a critical task. The code pass ran the checks and was approved for
+        # these bytes, which Get-CriticalReviewStage verified; this pass runs nothing and binds
+        # the same bytes by hash, as a plan review does.
+        $securityFiles = [System.Collections.Generic.List[object]]::new()
+        $securityPairs = [System.Collections.Generic.List[string]]::new()
+        foreach ($f in @($plan.ReviewFiles)) {
+            $securityFiles.Add([ordered]@{ path = [string]$f; sha256 = (Get-ReviewFileHash -RelativePath $f) })
+            $securityPairs.Add("$f = $(Get-ReviewFileHash -RelativePath $f)")
+        }
+        $securityHashes = [string]::Join(" ; ", $securityPairs)
+        $harnessEvidenceKind = "security"
+        $harnessEvidenceFiles = $securityFiles
+        $reviewPrompt = "Read-only SECURITY review, pass 2 of 2, of a task whose Task Preset is $($plan.Preset.Display). The code review pass already ran the project's checks against these exact bytes and was approved; do not repeat it, and judge security only. Be fast and minimal: keep tool calls to a strict minimum and do not explore the repository broadly. " +
+            "PROTOCOL-RUN EVIDENCE (produced by handoff.ps1 outside your sandbox): the files under review had these SHA-256 values when the code pass approved them: $securityHashes " +
+            "Verify rather than trust it: recompute the SHA-256 of each file listed above using a read-only command such as Get-FileHash, and compare. If any hash differs, the code changed after the code pass and you must return BLOCKED. " +
+            "Do NOT attempt to run the protocol test suite yourself. Do NOT read or follow AGENTS.md, CLAUDE.md, the codex-claude-handoff skill, or any other protocol or skill files. " +
+            "Never open files that hold credentials, such as .env, .env.local, .mcp.json or .codex/config.toml. If a Changed File is itself such a file, or a .pem or .key file, do not open it: committing it is a finding in itself, so return BLOCKED unless AI_HANDOFF.md records that the user approved committing that exact file. " +
+            "Inspect ONLY these sources initially: AI_HANDOFF.md for the current task and approved scope; the output of git status --short; and git diff -- for each of these Changed Files: $reviewFileList . " +
+            "For a Changed File that git status marks as untracked or new, if git diff -- for that file is empty or insufficient, inspect that file's current content directly as the diff equivalent; do not run git add, git add -N, or any other command that mutates the index or working tree. " +
+            "Look for: secrets, keys or tokens written into code, configuration, logs or output; authentication or authorization checks that are missing, bypassed or weakened; injection through SQL, shell commands or file paths; database changes that can lose or expose data, such as destructive or irreversible migrations, dropped constraints, and missing or weakened row-level security, grants or policies; payment handling, such as amounts, currency, idempotency and webhook signature verification; input validation at trust boundaries; sensitive data exposed in errors, logs or responses; and insecure defaults. " +
+            "Return BLOCKED for any finding that could expose data, lose data, or let someone act without permission, and name it in the reason. Return APPROVED only when you find none. " +
+            "Never install dependencies, use the network, deploy, access or mutate a database, inspect or modify secrets or production configuration, modify any file, or mutate the working tree or git index. " +
+            "If you use ripgrep on a pattern that begins with two dashes, pass it after a -- separator, for example rg -- the-pattern. " +
+            "Finish quickly. End your reply with a verdict block of EXACTLY four lines, each on its own line, nothing after them, and no surrounding punctuation. " +
+            "Line 1 must be exactly 'VERDICT: APPROVED' or exactly 'VERDICT: BLOCKED' (uppercase). " +
+            "Line 2 must be exactly 'REVIEWER: $($plan.BoundReviewer)'. " +
+            "Line 3 must be 'TASK: ' followed by the Current Task value copied verbatim from the Status section of AI_HANDOFF.md. " +
+            "Line 4 must be 'REASON: ' followed by a single concise one-line reason. " +
+            "Do not write the word VERDICT, REVIEWER, TASK, or REASON at the start of any earlier line."
     } else {
     $evidence = Get-ReviewTestEvidence -Files @($plan.ReviewFiles)
     $harnessEvidenceKind = "code"
@@ -9080,6 +9712,10 @@ function Invoke-ReviewRun {
         "Line 3 must be 'TASK: ' followed by the Current Task value copied verbatim from the Status section of AI_HANDOFF.md. " +
         "Line 4 must be 'REASON: ' followed by a single concise one-line reason. " +
         "Do not write the word VERDICT, REVIEWER, TASK, or REASON at the start of any earlier line."
+    # v3.20.1: a critical task's code pass says so; a standard task's prompt is unchanged.
+    if ($plan.Critical) {
+        $reviewPrompt = "This task's Task Preset is $($plan.Preset.Display). This is review pass 1 of 2, the code review; a separate security review follows if you approve. " + $reviewPrompt
+    }
     }
 
     # --- v3.5.0: run whichever tool holds the Reviewer role ---
@@ -9100,15 +9736,20 @@ function Invoke-ReviewRun {
     Write-Host ""
     if ($plan.ReviewerIsCodex) {
         Write-Host "Running Codex read-only review (timeout: ${TimeoutSeconds}s)..."
-        Write-Host "Invocation: codex exec$(Get-CodexModelDisplay) --cd `"$repoRoot`" --sandbox read-only --ephemeral --json --output-last-message `"$ReviewLastName`" -   (prompt via stdin)"
+        Write-Host "Invocation: codex exec$(Get-CodexModelDisplay) --cd `"$repoRoot`" --sandbox read-only --ephemeral --json --output-last-message `"$(Split-Path -Leaf $lastPath)`" -   (prompt via stdin)"
     } else {
         Write-Host "Running $($plan.BoundReviewer) read-only review (timeout: ${TimeoutSeconds}s)..."
-        Write-Host "Invocation: bounded runner -> npx --yes @anthropic-ai/claude-code --safe-mode --disallowed-tools `"Bash,Edit,Write,NotebookEdit`" -p `"<review prompt>`" --output-format text   (final message captured to $ReviewLastName)"
+        Write-Host "Invocation: bounded runner -> npx --yes @anthropic-ai/claude-code --safe-mode --disallowed-tools `"Bash,Edit,Write,NotebookEdit`" -p `"<review prompt>`" --output-format text   (final message captured to $(Split-Path -Leaf $lastPath))"
     }
     Write-Host ""
 
     # Clear any stale capture artifacts so old/partial output is never mistaken for this run.
     Remove-Item $jsonlPath, $lastPath -Force -ErrorAction SilentlyContinue
+    # v3.20.1: a new code pass of a critical task retires the old security pass with it, so a
+    # security verdict for earlier bytes can never pair with a new code verdict.
+    if ($plan.Critical -and -not $securityPass) {
+        Remove-Item (Join-Path $repoRoot $SecurityReviewJsonlName), (Join-Path $repoRoot $SecurityReviewLastName) -Force -ErrorAction SilentlyContinue
+    }
 
     if ($plan.ReviewerIsCodex) {
         # Run Codex as a tracked child process with a hard timeout. The prompt is written to a
@@ -9197,11 +9838,11 @@ function Invoke-ReviewRun {
         Write-Host "review-run: TIMED OUT after $TimeoutSeconds seconds."
         Write-Host "The Codex process (and its children) were terminated. NO final verdict was captured."
         if (Test-Path $jsonlPath) {
-            Write-Host "Partial, INCOMPLETE Codex output was preserved (NOT a verdict): $ReviewJsonlName"
+            Write-Host "Partial, INCOMPLETE Codex output was preserved (NOT a verdict): $(Split-Path -Leaf $jsonlPath)"
         }
         # A partial/empty last-message file must never be mistaken for a completed verdict.
         if (Test-Path $lastPath) { Remove-Item $lastPath -Force -ErrorAction SilentlyContinue }
-        Write-Host "No $ReviewLastName final verdict exists for this run."
+        Write-Host "No $(Split-Path -Leaf $lastPath) final verdict exists for this run."
         if (-not [string]::IsNullOrWhiteSpace($stderrText)) {
             Write-Host "Codex stderr (partial, before termination):"
             ($stderrText -split "`n") | ForEach-Object { Write-Host "  $($_.TrimEnd())" }
@@ -9221,11 +9862,11 @@ function Invoke-ReviewRun {
     if (-not $hasVerdict -and ($null -eq $codexExit -or $codexExit -eq 0)) {
         Write-Host "review-run: blocked."
         if ($null -eq $codexExit) {
-            Write-Host "Reason: Codex wrote no final message ($ReviewLastName), and no reliable process exit code was available; no review verdict was captured."
+            Write-Host "Reason: Codex wrote no final message ($(Split-Path -Leaf $lastPath)), and no reliable process exit code was available; no review verdict was captured."
         } else {
-            Write-Host "Reason: Codex exited 0 but wrote no final message ($ReviewLastName); no review verdict was captured."
+            Write-Host "Reason: Codex exited 0 but wrote no final message ($(Split-Path -Leaf $lastPath)); no review verdict was captured."
         }
-        Write-Host "Captured JSONL (if any): $ReviewJsonlName"
+        Write-Host "Captured JSONL (if any): $(Split-Path -Leaf $jsonlPath)"
         if (-not [string]::IsNullOrWhiteSpace($stderrText)) {
             Write-Host "Codex stderr:"
             ($stderrText -split "`n") | ForEach-Object { Write-Host "  $($_.TrimEnd())" }
@@ -9244,7 +9885,7 @@ function Invoke-ReviewRun {
     # above (exit 6), so reaching here with a null exit means a verdict file exists.
     if ($null -ne $codexExit -and $codexExit -ne 0) {
         Write-Host "review-run: Codex exited with a non-zero code ($codexExit)."
-        Write-Host "Captured JSONL (if any): $ReviewJsonlName"
+        Write-Host "Captured JSONL (if any): $(Split-Path -Leaf $jsonlPath)"
         if (-not [string]::IsNullOrWhiteSpace($stderrText)) {
             Write-Host "Codex stderr:"
             ($stderrText -split "`n") | ForEach-Object { Write-Host "  $($_.TrimEnd())" }
@@ -9255,13 +9896,14 @@ function Invoke-ReviewRun {
         exit 5
     }
 
-    if (Test-FreshContextReview) {
+    # v3.20.1: a critical task's pass leaves a harness record under either review rule.
+    if ((Test-FreshContextReview) -or $plan.Critical) {
         try {
             Write-HarnessReviewEvidence -JsonlPath $jsonlPath -LastPath $lastPath -Kind $harnessEvidenceKind -Files @($harnessEvidenceFiles) -Reviewer $plan.BoundReviewer -Implementer $plan.BoundImplementer
         } catch {
             Remove-Item $lastPath -Force -ErrorAction SilentlyContinue
             Write-Host "review-run: blocked."
-            Write-Host "Reason: the harness evidence record could not be written to $ReviewJsonlName ($_). Under fresh-context a verdict without it cannot count, so the capture was discarded."
+            Write-Host "Reason: the harness evidence record could not be written to $(Split-Path -Leaf $jsonlPath) ($_). A verdict without it cannot count here, so the capture was discarded."
             Write-Host "Stop category: Environment/Preflight - not a user decision."
             Write-Host "No git changes were made and AI_HANDOFF.md was not modified."
             Write-Host ""
@@ -9270,8 +9912,8 @@ function Invoke-ReviewRun {
     }
     Write-Host "review-run: complete (read-only capture)."
     Write-Host "Captured artifacts (local, gitignored - do not commit):"
-    Write-Host "  $ReviewJsonlName"
-    Write-Host "  $ReviewLastName"
+    Write-Host "  $(Split-Path -Leaf $jsonlPath)"
+    Write-Host "  $(Split-Path -Leaf $lastPath)"
     Write-Host ""
     Write-Host "Codex final message:"
     # Codex writes UTF-8 without a BOM. Windows PowerShell 5.1 otherwise reads it
@@ -9281,8 +9923,16 @@ function Invoke-ReviewRun {
     Write-Host "This step captured the review only. It made no git changes and did not modify AI_HANDOFF.md."
     Write-Host "To apply the captured verdict's local handoff transition, run:"
     Write-Host "  handoff.ps1 review-apply"
+    if ($plan.Critical -and -not $securityPass) {
+        Write-Host "(critical task: review-apply of an APPROVED code pass keeps READY_FOR_REVIEW; the next review-run is the security pass. BLOCKED returns to READY_FOR_IMPLEMENTATION.)"
+        Write-Host "Stop category: Operator Manual Action - run review-apply. A manual transition does not count for a critical task."
+    } elseif ($plan.Critical) {
+        Write-Host "(critical task, security pass: review-apply sets REVIEW_DONE for APPROVED or READY_FOR_IMPLEMENTATION for BLOCKED; it edits only AI_HANDOFF.md and runs no git.)"
+        Write-Host "Stop category: Operator Manual Action - run review-apply. A manual transition does not count for a critical task."
+    } else {
     Write-Host "(review-apply parses this verdict and sets REVIEW_DONE for APPROVED or READY_FOR_IMPLEMENTATION for BLOCKED; it edits only AI_HANDOFF.md and runs no git.)"
     Write-Host "Stop category: Operator Manual Action - run review-apply, or apply the transition manually."
+    }
     Write-Host ""
 }
 
@@ -9298,10 +9948,10 @@ function Invoke-ReviewRun {
 # REVIEWER is the bound Reviewer and whose TASK matches the current Current Task
 # (anti-stale guard).
 function Get-VerdictFromCapture {
-    param([string]$Path, [string]$ExpectedTask, [string]$BoundReviewer)
+    param([string]$Path, [string]$ExpectedTask, [string]$BoundReviewer, [string]$CaptureName = $ReviewLastName)
     $result = @{ Ok = $false; Verdict = ""; Reviewer = ""; Task = ""; Reason = ""; Error = "" }
     if (-not (Test-Path -LiteralPath $Path)) {
-        $result.Error = "No captured verdict file ($ReviewLastName) found. Run 'handoff.ps1 review-run' first to capture a Codex review verdict."
+        $result.Error = "No captured verdict file ($CaptureName) found. Run 'handoff.ps1 review-run' first to capture a Codex review verdict."
         return $result
     }
     # Codex output-last-message is UTF-8 without a BOM. Read it explicitly so the
@@ -9309,7 +9959,7 @@ function Get-VerdictFromCapture {
     # Windows PowerShell 5.1.
     $raw = Get-Content -Raw -Path $Path -Encoding utf8 -ErrorAction SilentlyContinue
     if ([string]::IsNullOrWhiteSpace($raw)) {
-        $result.Error = "Captured verdict file ($ReviewLastName) is empty; no verdict to apply."
+        $result.Error = "Captured verdict file ($CaptureName) is empty; no verdict to apply."
         return $result
     }
     $captureLines = $raw -split "`r?`n"
@@ -9555,12 +10205,18 @@ function Get-ReviewApplyPlan {
     # v3.5.0: read the role-named capture, falling back to the legacy vendor-named file
     # so an install carrying a verdict written by an earlier version still applies.
     $verdictPath = Resolve-CapturePath -RepoRoot (Get-Location).Path -Preferred $ReviewLastName -Legacy $LegacyReviewLastName
-    $verdict = Get-VerdictFromCapture -Path $verdictPath -ExpectedTask $CurrentTask -BoundReviewer $base.BoundReviewer
-    return @{ Base = $base; Verdict = $verdict }
+    $captureName = $ReviewLastName
+    # v3.20.1: the security pass of a critical task applies its own capture.
+    if ($base.Critical -and $base.ReviewPass -eq "security") {
+        $captureName = $SecurityReviewLastName
+        $verdictPath = Join-Path (Get-Location).Path $SecurityReviewLastName
+    }
+    $verdict = Get-VerdictFromCapture -Path $verdictPath -ExpectedTask $CurrentTask -BoundReviewer $base.BoundReviewer -CaptureName $captureName
+    return @{ Base = $base; Verdict = $verdict; CaptureName = $captureName }
 }
 
 function Show-ReviewApplyPlan {
-    param([hashtable]$Base, [hashtable]$Verdict)
+    param([hashtable]$Base, [hashtable]$Verdict, [string]$CaptureName = $ReviewLastName)
     Write-Host ""
     Write-Host "Review apply plan (consumes the captured verdict; edits only AI_HANDOFF.md; runs no git)"
     Write-Host "State:               $State"
@@ -9570,12 +10226,17 @@ function Show-ReviewApplyPlan {
     Write-Host "Bound Implementer:   $($Base.BoundImplementer)"
     Write-Host "Actual Reviewer:     $(if ($Base.TaskActors.Reviewer -ne '') { $Base.TaskActors.Reviewer } else { '(missing or ambiguous)' })"
     Write-Host "Actual Implementer:  $(if ($Base.TaskActors.Implementer -ne '') { $Base.TaskActors.Implementer } else { '(missing or ambiguous)' })"
-    Write-Host "Capture file:        $ReviewLastName (local, gitignored capture from review-run)"
+    Write-Host "Capture file:        $CaptureName (local, gitignored capture from review-run)"
+    if ($Base.Critical) {
+        Write-Host "Task Preset:         $($Base.Preset.Display)"
+        Write-Host "Review pass:         $(if ($Base.ReviewPass -eq 'security') { '2 of 2 - the security review' } else { '1 of 2 - the code review' })"
+    }
     if ($Verdict.Ok) {
         # v3.4.4: an APPROVED PLAN authorizes implementation; it does not finish the
         # task. Only an approved code review reaches REVIEW_DONE.
         $target = if ($Verdict.Verdict -ne "APPROVED") { "READY_FOR_IMPLEMENTATION / Waiting For: Implementer" }
                   elseif ($Base.PlanMode) { "READY_FOR_IMPLEMENTATION / Waiting For: Implementer (approved PLAN)" }
+                  elseif ($Base.Critical -and $Base.ReviewPass -ne "security") { "READY_FOR_REVIEW / Waiting For: Reviewer (critical task: the security review is next)" }
                   else { "REVIEW_DONE / Waiting For: User" }
         Write-Host "Captured verdict:    $($Verdict.Verdict)"
         Write-Host "Captured reason:     $($Verdict.Reason)"
@@ -9594,7 +10255,7 @@ function Invoke-ReviewApply {
     $plan = Get-ReviewApplyPlan
     $base = $plan.Base
     $verdict = $plan.Verdict
-    Show-ReviewApplyPlan -Base $base -Verdict $verdict
+    Show-ReviewApplyPlan -Base $base -Verdict $verdict -CaptureName $plan.CaptureName
 
     if (-not $base.Ok) {
         Write-Host "review-apply: blocked."
@@ -9611,8 +10272,22 @@ function Invoke-ReviewApply {
         Write-Host ""
         exit 1
     }
-    # v3.17.0: one tool in both roles - apply only a verdict review-run produced for these bytes.
-    if ($base.SingleVendor) {
+    $criticalPass = ""
+    if ($base.Critical) {
+        # v3.20.1: a critical task applies only a verdict review-run produced for these bytes,
+        # under either review rule, pass by pass.
+        $criticalPass = $base.ReviewPass
+        $applyEvidenceErrors = Test-HarnessReviewEvidence -Pass $criticalPass -Files @($base.ReviewFiles) -Prefix (Get-CriticalReviewPrefix -Pass $criticalPass)
+        if ($applyEvidenceErrors.Count -gt 0) {
+            Write-Host "review-apply: blocked."
+            foreach ($e in $applyEvidenceErrors) { Write-Host "Reason: $e" }
+            Write-Host "Stop category: Protocol Repair - a correction, not a product decision."
+            Write-Host "No files were changed and AI_HANDOFF.md was not modified."
+            Write-Host ""
+            exit 1
+        }
+    } elseif ($base.SingleVendor) {
+        # v3.17.0: one tool in both roles - apply only a verdict review-run produced for these bytes.
         $applyKind = if ($base.PlanMode) { "plan" } else { "code" }
         $applyFiles = if ($base.PlanMode) { @("AI_HANDOFF.md") } else { @($base.ReviewFiles) }
         $applyEvidenceErrors = Test-HarnessReviewEvidence -Kind $applyKind -Files $applyFiles
@@ -9630,7 +10305,11 @@ function Invoke-ReviewApply {
     # v3.4.4: an approved PLAN authorizes implementation; it does not finish the task.
     # Sending an approved plan to REVIEW_DONE would put a task with no code written into
     # the state whose only remaining step is the user's commit authorization.
-    if ($verdict.Verdict -eq "APPROVED" -and -not $plan.Base.PlanMode) {
+    # v3.20.1: an approved code pass of a critical task does not finish it either; the task
+    # stays with the Reviewer for the security pass.
+    if ($verdict.Verdict -eq "APPROVED" -and $criticalPass -eq "code") {
+        $newState = "READY_FOR_REVIEW"; $newWaiting = "Reviewer"
+    } elseif ($verdict.Verdict -eq "APPROVED" -and -not $plan.Base.PlanMode) {
         $newState = "REVIEW_DONE"; $newWaiting = "User"
     } else {
         $newState = "READY_FOR_IMPLEMENTATION"; $newWaiting = "Implementer"
@@ -9652,30 +10331,43 @@ function Invoke-ReviewApply {
         }
     }
 
-    $statusBody = @(
-        "- State: $newState",
-        "- Waiting For: $newWaiting",
-        "- Last Updated By: Reviewer",
-        "- Last Updated At: $date",
-        "- Current Task: $CurrentTask",
-        "- Model Profile: $HandoffModelProfile"
-    )
+    # v3.20.1: Task Preset and Authorized Operations survive a verdict (they were dropped here).
+    $cur = Get-Content -Encoding UTF8 -Path $HandoffFile
+    $statusBody = New-HandoffStatusBody -StateValue $newState -WaitingForValue $newWaiting -UpdatedBy "Reviewer" -UpdatedAt $date -Task $CurrentTask -ProfileValue $HandoffModelProfile -FromLines $cur
     $lastUpdateBody = @(
         "- Actor: Reviewer (Codex), applied from the captured review verdict via review-apply",
         "- Date: $date",
         "- Task: Applied the captured Codex review verdict for '$CurrentTask'.",
         "- Verdict: $($verdict.Verdict)",
         "- Reason: $($verdict.Reason)",
-        "- Source: $ReviewLastName (local, gitignored capture from review-run; not committed)"
+        "- Source: $($plan.CaptureName) (local, gitignored capture from review-run; not committed)"
     )
-    # v3.17.0 (review fix): name the exact capture applied, so a leftover record (a plan
-    # review, an earlier round) can never stand in for a code verdict that was not applied.
-    if (Test-FreshContextReview) {
+    if ($criticalPass -eq "security") {
+        # The security pass keeps the code pass's two lines when it approves, so commit and
+        # release can tie both verdicts to the bytes. A rejection drops them: both passes run again.
+        $lastUpdateBody += "- Review Pass: security (2 of 2)"
+        if ($verdict.Verdict -eq "APPROVED") {
+            foreach ($line in (Get-SectionLines -Lines $Lines -Heading "Last Update")) {
+                if ($line -match '^-\s*(Capture SHA-256|Harness Record SHA-256):\s*[0-9a-fA-F]{64}\s*$') { $lastUpdateBody += $line.Trim() }
+            }
+        }
+        $lastUpdateBody += "- Security Capture SHA-256: $(Get-ReviewFileHash -RelativePath $SecurityReviewLastName)"
+        $securityRecordHash = Get-HarnessReviewEvidenceLineHash -JsonlName $SecurityReviewJsonlName
+        if ($securityRecordHash -ne "") { $lastUpdateBody += "- Security Harness Record SHA-256: $securityRecordHash" }
+    } elseif ((Test-FreshContextReview) -or $criticalPass -eq "code") {
+        # v3.17.0 (review fix): name the exact capture applied, so a leftover record (a plan
+        # review, an earlier round) can never stand in for a code verdict that was not applied.
+        if ($criticalPass -eq "code") { $lastUpdateBody += "- Review Pass: code (1 of 2)" }
         $lastUpdateBody += "- Capture SHA-256: $(Get-ReviewFileHash -RelativePath $ReviewLastName)"
         $appliedRecordHash = Get-HarnessReviewEvidenceLineHash
         if ($appliedRecordHash -ne "") { $lastUpdateBody += "- Harness Record SHA-256: $appliedRecordHash" }
     }
-    if ($verdict.Verdict -eq "APPROVED") {
+    if ($verdict.Verdict -eq "APPROVED" -and $criticalPass -eq "code") {
+        $nextStepBody = @(
+            "- Reviewer: the code review (pass 1 of 2) of this critical task is approved. Run the",
+            "  security review now: 'handoff.ps1 review-run', then 'handoff.ps1 review-apply'."
+        )
+    } elseif ($verdict.Verdict -eq "APPROVED") {
         $nextStepBody = @(
             "- User: the Reviewer (Codex) attested technical readiness (REVIEW_DONE). Grant commit",
             "  authorization, then use 'handoff.ps1 commit-approved' to commit only Changed Files.",
@@ -9690,7 +10382,6 @@ function Invoke-ReviewApply {
 
     # Section-preserving rewrite: Status, Last Update, and Next Recommended Step must all
     # exist or we fail closed without writing anything. Every other section is preserved.
-    $cur = Get-Content -Encoding UTF8 -Path $HandoffFile
     $r1 = Set-HandoffSectionBody -Lines $cur       -Heading "Status"               -NewBody $statusBody
     $r2 = Set-HandoffSectionBody -Lines $r1.Lines  -Heading "Last Update"          -NewBody $lastUpdateBody
     $r3 = Set-HandoffSectionBody -Lines $r2.Lines  -Heading "Next Recommended Step" -NewBody $nextStepBody
@@ -9713,7 +10404,10 @@ function Invoke-ReviewApply {
     Write-Host "AI_HANDOFF.md: State -> $newState / Waiting For -> $newWaiting (from captured $($verdict.Verdict) verdict)."
     Write-Host ""
     Write-Host "Next steps:"
-    if ($verdict.Verdict -eq "APPROVED") {
+    if ($verdict.Verdict -eq "APPROVED" -and $criticalPass -eq "code") {
+        Write-Host "  1. Reviewer: run the security review (pass 2 of 2) of this critical task: handoff.ps1 review-run, then review-apply."
+        Write-Host "  2. The task is not done: commit-check refuses it until the security pass is approved for the same bytes."
+    } elseif ($verdict.Verdict -eq "APPROVED") {
         Write-Host "  1. User: grant commit authorization; the Reviewer attested technical readiness."
         Write-Host "  2. Use handoff.ps1 commit-check, then commit-approved with the exact authorization token when ready."
     } else {
@@ -9918,15 +10612,16 @@ function Invoke-MasterRun {
         "Inspect ONLY these sources, and only as needed: AI_HANDOFF.md for the current task; AI_SEQUENCE.md for current and next task ordering if it exists; the output of git status --short; and, only if needed to classify, the protocol docs .ai/skills/codex-claude-handoff/ADAPTERS.md and .ai/skills/codex-claude-handoff/PROTOCOL_METHOD.md. Do not modify any file. " +
         "Decide how the current NEEDS_ANALYSIS task should be routed (which gate it needs and which actors should hold it). " +
         "If you use ripgrep on a pattern that begins with two dashes, pass it after a -- separator, for example rg -- the-pattern. " +
-        "Finish quickly. End your reply with a recommendation block of EXACTLY seven lines, each on its own line, nothing after them, and no surrounding punctuation. " +
+        "Finish quickly. End your reply with a recommendation block of EXACTLY eight lines, each on its own line, nothing after them, and no surrounding punctuation. " +
         "Line 1 must be 'MASTER_RECOMMENDATION: ' followed by exactly one of READY_FOR_IMPLEMENTATION, PLAN_REQUIRED, NEEDS_INVESTIGATION, or BLOCKED. " +
         "Line 2 must be 'WAITING_FOR: ' followed by exactly one of Implementer or User. " +
         "Line 3 must be 'IMPLEMENTER: ' followed by a tool name or TBD. " +
         "Line 4 must be 'REVIEWER: ' followed by a tool name or TBD. " +
         "Line 5 must be 'TASK: ' followed by the current Current Task exactly. " +
         "Line 6 must be 'MODEL_PROFILE: ' followed by exactly one of inherit, economy, cheap_readonly, standard, or high_reasoning. Choose the least expensive profile that can reliably complete and verify the work; use high_reasoning only for expensive-to-get-wrong work. " +
-        "Line 7 must be 'REASON: ' followed by a single concise one-line reason. " +
-        "Do not write MASTER_RECOMMENDATION, WAITING_FOR, IMPLEMENTER, REVIEWER, TASK, MODEL_PROFILE, or REASON at the start of any earlier line."
+        "Line 7 must be 'TASK_PRESET: ' followed by exactly one of standard or critical. Choose critical when the task touches secrets, database schema or data, authentication or payments, or when a mistake would be costly or hard to undo; otherwise standard. A critical task gets a second, security review. " +
+        "Line 8 must be 'REASON: ' followed by a single concise one-line reason. " +
+        "Do not write MASTER_RECOMMENDATION, WAITING_FOR, IMPLEMENTER, REVIEWER, TASK, MODEL_PROFILE, TASK_PRESET, or REASON at the start of any earlier line."
 
     Write-Host ""
     Write-Host "Running Codex read-only Master analysis (timeout: ${TimeoutSeconds}s)..."
@@ -10097,7 +10792,7 @@ function Invoke-MasterRun {
 
 function Get-MasterRecommendationFromCapture {
     param([string]$Path, [string]$ExpectedTask)
-    $result = @{ Ok = $false; Recommendation = ""; WaitingFor = ""; Implementer = ""; Reviewer = ""; Task = ""; ModelProfile = ""; Reason = ""; Error = "" }
+    $result = @{ Ok = $false; Recommendation = ""; WaitingFor = ""; Implementer = ""; Reviewer = ""; Task = ""; ModelProfile = ""; TaskPreset = ""; Reason = ""; Error = "" }
     if (-not (Test-Path -LiteralPath $Path)) {
         $result.Error = "No captured Master recommendation file ($MasterLastName) found. Run 'handoff.ps1 master-run' first to capture a Codex Master recommendation."
         return $result
@@ -10117,6 +10812,7 @@ function Get-MasterRecommendationFromCapture {
     $reviewerLines    = @($captureLines | Where-Object { $_ -match '^\s*REVIEWER:\s*(.+?)\s*$' })
     $taskLines        = @($captureLines | Where-Object { $_ -match '^\s*TASK:\s*(.+?)\s*$' })
     $modelProfileLines = @($captureLines | Where-Object { $_ -match '^\s*MODEL_PROFILE:\s*(.+?)\s*$' })
+    $taskPresetLines  = @($captureLines | Where-Object { $_ -match '^\s*TASK_PRESET:\s*(.+?)\s*$' })
     $reasonLines      = @($captureLines | Where-Object { $_ -match '^\s*REASON:\s*(.+?)\s*$' })
     if ($recLines.Count         -ne 1) { $result.Error = "Captured recommendation must contain exactly one MASTER_RECOMMENDATION: line (found $($recLines.Count)). The capture is malformed or stale; re-run master-run."; return $result }
     if ($waitingLines.Count     -ne 1) { $result.Error = "Captured recommendation must contain exactly one WAITING_FOR: line (found $($waitingLines.Count))."; return $result }
@@ -10124,6 +10820,8 @@ function Get-MasterRecommendationFromCapture {
     if ($reviewerLines.Count    -ne 1) { $result.Error = "Captured recommendation must contain exactly one REVIEWER: line (found $($reviewerLines.Count))."; return $result }
     if ($taskLines.Count        -ne 1) { $result.Error = "Captured recommendation must contain exactly one TASK: line (found $($taskLines.Count))."; return $result }
     if ($modelProfileLines.Count -gt 1) { $result.Error = "Captured recommendation may contain at most one MODEL_PROFILE: line (found $($modelProfileLines.Count))."; return $result }
+    # v3.20.1: optional, so a capture written before this version still applies.
+    if ($taskPresetLines.Count -gt 1) { $result.Error = "Captured recommendation may contain at most one TASK_PRESET: line (found $($taskPresetLines.Count))."; return $result }
     if ($reasonLines.Count      -ne 1) { $result.Error = "Captured recommendation must contain exactly one REASON: line (found $($reasonLines.Count))."; return $result }
     [void]($recLines[0]         -match '^\s*MASTER_RECOMMENDATION:\s*(.+?)\s*$'); $rec         = $Matches[1].Trim()
     [void]($waitingLines[0]     -match '^\s*WAITING_FOR:\s*(.+?)\s*$');           $waiting     = $Matches[1].Trim()
@@ -10136,6 +10834,15 @@ function Get-MasterRecommendationFromCapture {
         $capturedModelProfile = Normalize-ModelProfile -Value $Matches[1].Trim()
     }
     [void]($reasonLines[0]      -match '^\s*REASON:\s*(.+?)\s*$');                $reason      = $Matches[1].Trim()
+    $capturedTaskPreset = ""
+    if ($taskPresetLines.Count -eq 1) {
+        [void]($taskPresetLines[0] -match '^\s*TASK_PRESET:\s*(.+?)\s*$')
+        $capturedTaskPreset = $Matches[1].Trim().ToLowerInvariant()
+        if ($TaskPresetValues -notcontains $capturedTaskPreset) {
+            $result.Error = "TASK_PRESET must be exactly standard or critical (found: '$($Matches[1].Trim())')."
+            return $result
+        }
+    }
 
     $allowed = @("READY_FOR_IMPLEMENTATION", "PLAN_REQUIRED", "NEEDS_INVESTIGATION", "BLOCKED")
     if (-not ($allowed -contains $rec)) {
@@ -10206,6 +10913,7 @@ function Get-MasterRecommendationFromCapture {
     $result.Reviewer = $reviewer
     $result.Task = $task
     $result.ModelProfile = $resolvedProfile
+    $result.TaskPreset = $capturedTaskPreset
     $result.Reason = $reason
     return $result
 }
@@ -10267,6 +10975,15 @@ function Show-MasterApplyPlan {
         Write-Host "Captured waiting:   $($rec.WaitingFor)"
         Write-Host "Captured actors:    Implementer=$($rec.Implementer); Reviewer=$($rec.Reviewer)"
         Write-Host "Model profile:      $($rec.ModelProfile)"
+        # v3.20.1: the Master proposes; it can raise the level, never lower it.
+        $applyPreset = Get-TaskPresetState
+        if ($rec.TaskPreset -eq "critical") {
+            Write-Host "Task preset:        critical (proposed by the Master; will be written to Status)"
+        } elseif ($rec.TaskPreset -eq "standard") {
+            Write-Host "Task preset:        standard proposed; the level stays $($applyPreset.Display) (master-apply never lowers it)"
+        } else {
+            Write-Host "Task preset:        not proposed; the level stays $($applyPreset.Display)"
+        }
         Write-Host "Captured reason:    $($rec.Reason)"
         Write-Host "Would transition to: $($rec.Recommendation) / Waiting For: $($rec.WaitingFor)"
     } else {
@@ -10315,14 +11032,11 @@ function Invoke-MasterApply {
         }
     }
 
-    $statusBody = @(
-        "- State: $($rec.Recommendation)",
-        "- Waiting For: $($rec.WaitingFor)",
-        "- Last Updated By: Master",
-        "- Last Updated At: $date",
-        "- Current Task: $CurrentTask",
-        "- Model Profile: $($rec.ModelProfile)"
-    )
+    $cur = Get-Content -Encoding UTF8 -Path $HandoffFile
+    # v3.20.1: the Master may raise the level, never lower it: a 'standard' proposal keeps
+    # whatever the Status section already declares.
+    $masterPreset = if ($rec.TaskPreset -eq "critical") { "critical" } else { "" }
+    $statusBody = New-HandoffStatusBody -StateValue $rec.Recommendation -WaitingForValue $rec.WaitingFor -UpdatedBy "Master" -UpdatedAt $date -Task $CurrentTask -ProfileValue $rec.ModelProfile -FromLines $cur -TaskPreset $masterPreset
     $lastUpdateBody = @(
         "- Actor: Master (Codex), applied from the captured Master recommendation via master-apply",
         "- Date: $date",
@@ -10370,7 +11084,6 @@ function Invoke-MasterApply {
         }
     }
 
-    $cur = Get-Content -Encoding UTF8 -Path $HandoffFile
     $r1 = Set-HandoffSectionBody -Lines $cur       -Heading "Status"                -NewBody $statusBody
     $r2 = Set-HandoffSectionBody -Lines $r1.Lines  -Heading "Last Update"           -NewBody $lastUpdateBody
     $r3 = Set-HandoffSectionBody -Lines $r2.Lines  -Heading "Task Actors"           -NewBody $taskActorsBody
@@ -10619,14 +11332,8 @@ function Invoke-InterruptedCorrectionRecovery {
     param([string]$Reason, [int]$ExitCode)
 
     $date = (Get-Date).ToString("yyyy-MM-dd")
-    $statusBody = @(
-        "- State: READY_FOR_REVIEW",
-        "- Waiting For: Reviewer",
-        "- Last Updated By: Automation Recovery",
-        "- Last Updated At: $date",
-        "- Current Task: $CurrentTask",
-        "- Model Profile: $HandoffModelProfile"
-    )
+    $cur = Get-Content -Encoding UTF8 -Path $HandoffFile
+    $statusBody = New-HandoffStatusBody -StateValue "READY_FOR_REVIEW" -WaitingForValue "Reviewer" -UpdatedBy "Automation Recovery" -UpdatedAt $date -Task $CurrentTask -ProfileValue $HandoffModelProfile -FromLines $cur
     $lastUpdateBody = @(
         "- Actor: Automation Recovery after interrupted Claude correction",
         "- Date: $date",
@@ -10640,7 +11347,6 @@ function Invoke-InterruptedCorrectionRecovery {
         "  and approve or return focused changes. Do not rely on Automation Recovery as technical approval."
     )
 
-    $cur = Get-Content -Encoding UTF8 -Path $HandoffFile
     $r1 = Set-HandoffSectionBody -Lines $cur      -Heading "Status"                -NewBody $statusBody
     $r2 = Set-HandoffSectionBody -Lines $r1.Lines -Heading "Last Update"           -NewBody $lastUpdateBody
     $r3 = Set-HandoffSectionBody -Lines $r2.Lines -Heading "Next Recommended Step" -NewBody $nextStepBody
@@ -11620,6 +12326,7 @@ switch ($Command) {
     "master-run"   { Invoke-MasterRun }
     "master-apply" { Invoke-MasterApply }
     "verify"       { Invoke-Verify }
+    "preset"       { Invoke-Preset }
     "cycle"        { Invoke-Cycle }
     "run-next"     { Invoke-Cycle -CommandLabel "run-next" }
     "loop"         { Invoke-Loop }
@@ -11657,6 +12364,7 @@ switch ($Command) {
             Write-Host "  master-run [-TimeoutSeconds N] [-CodexModel M] [-CodexEffort E] [-AllowModelEscalation] [-Yes]  Run a read-only Master analysis and capture its route."
             Write-Host "  master-apply [-Yes]       Apply the captured Master route to AI_HANDOFF.md."
             Write-Host "  verify [-TimeoutSeconds N]  Run the project's checks and record the result in VERIFY_LAST.json. Reports; does not block."
+            Write-Host "  preset [-Set <standard|critical>] [-Yes]  Show or set the task's depth level; critical needs two reviews."
             Write-Host "  commit-check [-Message `"<msg>`"]  Dry-run the guarded commit plan. Never mutates git."
             Write-Host "  commit-approved -Message `"<msg>`" -Authorize `"I_AUTHORIZE_COMMIT`"  Create the approved local commit. No push, tag or release."
             Write-Host "  release-check -Version vX.Y.Z  Dry-run the guarded release plan. Never mutates git."

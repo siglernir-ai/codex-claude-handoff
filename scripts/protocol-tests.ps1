@@ -3006,6 +3006,470 @@ $null = & $PwshExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot
 $vfUpAfter = Get-Content -Raw -LiteralPath $vfUpIgnore
 Check "an install.ps1 upgrade appends /VERIFY_LAST.json to an existing .gitignore once and keeps every line" (($vfUpBefore -notmatch '(?m)^/VERIFY_LAST\.json') -and $vfUpAfter.StartsWith($vfUpBefore) -and ($vfUpAfter.Substring($vfUpBefore.Length) -match '(?m)^/VERIFY_LAST\.json\r?$') -and (@([regex]::Matches($vfUpAfter, '(?m)^/VERIFY_LAST\.json\r?$')).Count -eq 1))
 
+# --- v3.20.1: the task's depth level, standard or critical ---
+#
+# One Status line, one builder for the Status section, a sensitive-path table shared with
+# handoff.sh, two review passes with their own harness records for a critical task, the
+# Master's eighth line, the preset command and the window's Depth row. Every helper process
+# here is bounded: a run that does not exit in time is killed with its tree and its check fails.
+Write-Host "[4C-5] Task Preset: standard and critical (v3.20.1)"
+
+$tpEmptyIn = Join-Path $FixtureRoot "tp-empty-stdin.txt"
+[System.IO.File]::WriteAllText($tpEmptyIn, "")
+function Invoke-TpProcess {
+    param([string]$FilePath, [string[]]$ArgumentList, [string]$WorkDir, [hashtable]$Env = @{}, [int]$TimeoutSec = 240)
+    $id = [Guid]::NewGuid().ToString("N")
+    $outFile = Join-Path $FixtureRoot "tp-$id.out"
+    $errFile = Join-Path $FixtureRoot "tp-$id.err"
+    $saved = @{}
+    foreach ($k in $Env.Keys) { $saved[$k] = [System.Environment]::GetEnvironmentVariable($k, "Process"); [System.Environment]::SetEnvironmentVariable($k, $Env[$k], "Process") }
+    $quoted = @($ArgumentList | ForEach-Object { if ($_ -match '[\s"]' -or $_ -eq "") { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } })
+    $code = "timeout"
+    try {
+        $proc = Start-Process -FilePath $FilePath -ArgumentList $quoted -WorkingDirectory $WorkDir -WindowStyle Hidden -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile -RedirectStandardInput $tpEmptyIn
+        $null = $proc.Handle
+        if ($proc.WaitForExit($TimeoutSec * 1000)) {
+            $proc.WaitForExit()
+            $code = $proc.ExitCode
+        } else {
+            try { $null = & taskkill.exe /T /F /PID $proc.Id 2>$null } catch { }
+            $code = "timeout"
+        }
+    } finally {
+        foreach ($k in $saved.Keys) { [System.Environment]::SetEnvironmentVariable($k, $saved[$k], "Process") }
+    }
+    $out = ""
+    foreach ($f in @($outFile, $errFile)) { if (Test-Path -LiteralPath $f) { $out += [System.IO.File]::ReadAllText($f) } }
+    return @{ Code = $code; Out = $out }
+}
+function Invoke-TpHandoff {
+    param([string]$WorkDir, [string[]]$Arguments, [hashtable]$Env = @{}, [string]$Script = $HandoffScript, [int]$TimeoutSec = 240)
+    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $Script) + @($Arguments)
+    return (Invoke-TpProcess -FilePath $PwshExe -ArgumentList $argList -WorkDir $WorkDir -Env $Env -TimeoutSec $TimeoutSec)
+}
+function New-TpHandoff {
+    param([string]$State = "READY_FOR_REVIEW", [string]$WaitingFor = "Reviewer", [string]$Task = "tp critical task", [string]$StatusExtra = "", [string]$ChangedFiles = "- db/migrations/001.sql", [string]$Actor = "- Actor: Test (Implementer)", [string]$Implementer = "Claude Code", [string]$Reviewer = "Codex", [string]$LastUpdateExtra = "")
+    $extra = if ($StatusExtra -ne "") { "`n" + $StatusExtra } else { "" }
+    return "# AI Handoff`n`n## Status`n- State: $State`n- Waiting For: $WaitingFor`n- Last Updated By: Test`n- Last Updated At: 2026-06-14`n- Current Task: $Task$extra`n`n## Last Update`n$Actor`n- Date: 2026-06-14$LastUpdateExtra`n`n## Task Actors`n- Implementer: $Implementer`n- Reviewer: $Reviewer`n`n## Changed Files`n$ChangedFiles`n`n## Dialogue / Open Questions`n- None`n`n## Next Recommended Step`n- See AI_HANDOFF.md.`n"
+}
+function New-TpFixture {
+    param([string]$Handoff, [string[]]$Files = @("db/migrations/001.sql"), [string]$Roles = $DefaultRoles)
+    $fx = New-Fixture -Files @{ "AI_HANDOFF.md" = $Handoff; ".ai/roles/ROLE_ASSIGNMENT.md" = $Roles } -InitGit
+    Initialize-FixtureGitBaseline -Dir $fx
+    foreach ($f in $Files) {
+        $target = Join-Path $fx $f
+        New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+        [System.IO.File]::WriteAllText($target, "-- fixture $f`n")
+    }
+    return $fx
+}
+function Get-TpText { param([string]$Dir, [string]$Rel) $p = Join-Path $Dir $Rel; if (Test-Path -LiteralPath $p) { return [System.IO.File]::ReadAllText($p) } else { return "" } }
+function Get-TpHash { param([string]$Dir, [string]$Rel) $p = Join-Path $Dir $Rel; if (Test-Path -LiteralPath $p) { return (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash } else { return "<absent>" } }
+function Get-TpStatus { param([string]$Dir) $t = Get-TpText -Dir $Dir -Rel "AI_HANDOFF.md"; if ($t -match '(?s)## Status\r?\n(.*?)(\r?\n## |\z)') { return $Matches[1] } else { return "" } }
+function Get-TpLastUpdate { param([string]$Dir) $t = Get-TpText -Dir $Dir -Rel "AI_HANDOFF.md"; if ($t -match '(?s)## Last Update\r?\n(.*?)(\r?\n## |\z)') { return $Matches[1] } else { return "" } }
+
+# A stand-in Codex Reviewer: it writes its verdict where --output-last-message says, as the
+# real CLI does, and the prompt it was given to TP_PROMPT_FILE, outside the fixture.
+$tpFakeCodex = Join-Path $FixtureRoot "fake-codex-task-preset.cmd"
+[System.IO.File]::WriteAllText($tpFakeCodex, (@(
+    '@echo off',
+    'if "%~2"=="--help" exit /b 0',
+    'set "TP_OUT="',
+    ':tpargs',
+    'if "%~1"=="" goto tprun',
+    'if "%~1"=="--output-last-message" set "TP_OUT=%~2"',
+    'shift',
+    'goto tpargs',
+    ':tprun',
+    'if defined TP_PROMPT_FILE findstr "^" > "%TP_PROMPT_FILE%"',
+    'if "%TP_OUT%"=="" exit /b 7',
+    'echo VERDICT: %TP_VERDICT%> "%TP_OUT%"',
+    'echo REVIEWER: %TP_REVIEWER%>> "%TP_OUT%"',
+    'echo TASK: %TP_TASK%>> "%TP_OUT%"',
+    'echo REASON: fixture verdict>> "%TP_OUT%"',
+    'exit /b 0'
+) -join "`r`n") + "`r`n", (New-Object System.Text.ASCIIEncoding))
+$tpTask = "tp critical task"
+function Get-TpEnv { param([string]$Verdict = "APPROVED", [string]$Prompt, [string]$Task = $tpTask, [string]$Reviewer = "Codex") return @{ CODEX_CLI = $tpFakeCodex; TP_VERDICT = $Verdict; TP_REVIEWER = $Reviewer; TP_TASK = $Task; TP_PROMPT_FILE = $Prompt } }
+function New-TpPromptPath { return (Join-Path $FixtureRoot ("tp-prompt-" + [Guid]::NewGuid().ToString("N") + ".txt")) }
+function Get-TpPrompt { param([string]$Path) if (Test-Path -LiteralPath $Path) { return [System.IO.File]::ReadAllText($Path) } else { return "" } }
+
+# v3.20.0's handoff.ps1, from the repository's own history: a standard task must behave as it did.
+$tpOldScript = Join-Path $FixtureRoot "handoff-v3.20.0.ps1"
+$tpOldOk = $false
+$prevEapTp = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    $tpOldText = @(& git -C $RepoRoot show "bb53e11:scripts/handoff.ps1" 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $tpOldText.Count -gt 1000) {
+        [System.IO.File]::WriteAllText($tpOldScript, (($tpOldText -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+        $tpOldOk = $true
+    }
+} catch { } finally { $ErrorActionPreference = $prevEapTp }
+
+$tpSrc = [System.IO.File]::ReadAllText($HandoffScript)
+$tpTokens = $null
+$tpErrors = $null
+$tpAst = [System.Management.Automation.Language.Parser]::ParseFile($HandoffScript, [ref]$tpTokens, [ref]$tpErrors)
+
+# --- One builder for the Status section, and no writer around it ---
+$tpBuilder = @($tpAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($n.Name -eq "New-HandoffStatusBody") }, $true))
+$tpSrcLines = $tpSrc -split "`r?`n"
+$tpStateWriters = @()
+for ($i = 0; $i -lt $tpSrcLines.Count; $i++) { if ($tpSrcLines[$i].Contains("- State: ")) { $tpStateWriters += ($i + 1) } }
+$tpOutside = @($tpStateWriters | Where-Object { ($tpBuilder.Count -ne 1) -or ($_ -lt $tpBuilder[0].Extent.StartLineNumber) -or ($_ -gt $tpBuilder[0].Extent.EndLineNumber) })
+Check "only New-HandoffStatusBody writes a '- State: ' line: no Status writer bypasses the builder" (($tpBuilder.Count -eq 1) -and ($tpStateWriters.Count -ge 1) -and ($tpOutside.Count -eq 0)) "outside lines: $($tpOutside -join ', ')"
+$tpStatusCalls = @([regex]::Matches($tpSrc, 'Set-HandoffSectionBody -Lines \S+\s+-Heading "Status"\s+-NewBody (\$\w+)'))
+$tpStatusAssign = @([regex]::Matches($tpSrc, '(?m)^\s*\$statusBody = (.+)$') | ForEach-Object { $_.Groups[1].Value })
+Check "every Status rewrite passes the builder's body, and every such body comes from the builder" (($tpStatusCalls.Count -eq 5) -and (@($tpStatusCalls | Where-Object { $_.Groups[1].Value -ne '$statusBody' }).Count -eq 0) -and ($tpStatusAssign.Count -eq 5) -and (@($tpStatusAssign | Where-Object { $_ -notmatch '^New-HandoffStatusBody ' }).Count -eq 0)) "calls=$($tpStatusCalls.Count) assigns=$($tpStatusAssign -join ' | ')"
+$tpHeredocStatus = @()
+for ($i = 0; $i -lt $tpSrcLines.Count - 1; $i++) { if ($tpSrcLines[$i] -ceq "## Status") { $tpHeredocStatus += $tpSrcLines[$i + 1] } }
+Check "each here-string that writes a whole handoff takes its Status section from the builder" (($tpHeredocStatus.Count -eq 2) -and (@($tpHeredocStatus | Where-Object { ($_ -notmatch '^\$(\w+)$') -or ($tpSrc -notmatch ('\$' + $Matches[1] + ' = \(New-HandoffStatusBody ')) }).Count -eq 0)) ($tpHeredocStatus -join " | ")
+
+# The builder, the reader and the compressor, called directly.
+$tpWanted = @("Get-SectionLines", "New-HandoffStatusBody", "Compress-HandoffForNextTask", "Get-SensitivePathArea", "New-NextHandoffContent")
+$tpFns = @($tpAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($tpWanted -contains $n.Name) }, $true))
+$tpVars = @($tpAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.AssignmentStatementAst]) -and ($n.Left.Extent.Text -in @('$StatusCarriedLinePattern', '$HandoffKeepSections', '$HandoffResetSections')) -and ($n.Parent.Parent -is [System.Management.Automation.Language.ScriptBlockAst]) }, $true))
+if ($tpFns.Count -eq $tpWanted.Count) {
+    . ([scriptblock]::Create(((@($tpVars) + @($tpFns)) | ForEach-Object { $_.Extent.Text }) -join "`n`n"))
+    $tpLinesIn = @("# AI Handoff", "", "## Status", "- State: READY_FOR_REVIEW", "- Task Preset: critical", "- Authorized Operations: none", "- Stray: dropped as before", "- task preset: critical", "", "## Last Update", "- Actor: x")
+    $tpBody = (New-HandoffStatusBody -StateValue "REVIEW_DONE" -WaitingForValue "User" -UpdatedBy "Reviewer" -UpdatedAt "2026-01-01" -Task "t" -ProfileValue "auto" -FromLines $tpLinesIn)
+    Check "the builder carries every Task Preset and Authorized Operations line verbatim, and only those" ((($tpBody -join "|") -ceq "- State: REVIEW_DONE|- Waiting For: User|- Last Updated By: Reviewer|- Last Updated At: 2026-01-01|- Current Task: t|- Model Profile: auto|- Task Preset: critical|- Authorized Operations: none|- task preset: critical")) ($tpBody -join "|")
+    $tpBodyNew = (New-HandoffStatusBody -StateValue "NEEDS_ANALYSIS" -WaitingForValue "Master" -UpdatedBy "x" -UpdatedAt "d" -Task "t" -ProfileValue "auto" -FromLines $tpLinesIn -NewTask)
+    Check "the builder drops both lines for a new task" (($tpBodyNew -join "|") -notmatch "Task Preset|Authorized Operations") ($tpBodyNew -join "|")
+    $tpBodySet = (New-HandoffStatusBody -StateValue "S" -WaitingForValue "W" -UpdatedBy "x" -UpdatedAt "d" -Task "t" -ProfileValue "auto" -FromLines $tpLinesIn -TaskPreset "standard")
+    Check "-TaskPreset replaces every Task Preset line with one and keeps the authorization" ((@($tpBodySet | Where-Object { $_ -match '^- Task Preset:' }).Count -eq 1) -and ($tpBodySet -contains "- Task Preset: standard") -and ($tpBodySet -contains "- Authorized Operations: none")) ($tpBodySet -join "|")
+    $tpCompressed = Compress-HandoffForNextTask -Lines @("# AI Handoff", "", "## Status", "- State: REVIEW_DONE", "- Task Preset: critical", "- Authorized Operations: database", "", "## Old Notes", "- gone", "", "## Done", "- something")
+    Check "the AI_HANDOFF.md compression keeps the Task Preset and Authorized Operations lines" ((@($tpCompressed.Lines) -contains "- Task Preset: critical") -and (@($tpCompressed.Lines) -contains "- Authorized Operations: database") -and ($tpCompressed.Dropped -eq 1))
+    $tpSeqText = New-NextHandoffContent -Plan @{ NextRow = @{ Task = "the next task" }; SupersededRows = @(); ReleasedVersion = "v1.0.0"; Commit = "abc1234"; Tag = "v1.0.0" }
+    Check "sequence-advance writes the next task's Status through the builder, at standard and with no authorization" (($tpSeqText -match "(?m)^- State: NEEDS_ANALYSIS\r?$") -and ($tpSeqText -match "(?m)^- Current Task: the next task\r?$") -and ($tpSeqText -notmatch "Task Preset|Authorized Operations"))
+} else {
+    Check "the builder, the compressor, the path table and the sequence writer are functions of their own" $false "found $($tpFns.Count) of $($tpWanted.Count)"
+}
+
+# --- The sensitive-path table, and handoff.sh answering exactly as handoff.ps1 does ---
+$tpPathTable = @(
+    @(".env", "secrets"), @("./.env", "secrets"), @("config/.env.local", "secrets"), @("prod.env", "secrets"), @(".ENV.Production", "secrets"),
+    @(".env.example", ""), @("app/.env.sample", ""), @(".env.template", ""), @("example.env", ""), @("docs/environment.md", ""),
+    @(".mcp.json", "secrets"), @("tools/.mcp.json", "secrets"), @(".codex/config.toml", "secrets"), @("config.toml", ""), @("certs/server.pem", "secrets"), @("keys/id.KEY", "secrets"),
+    @("supabase/migrations/007.sql", "database"), @("db/schema.SQL", "database"), @("migrations/README.md", "database"), @("prisma/schema.prisma", "database"), @("schema.prisma", ""), @("src/migrationsHelper.ts", ""),
+    @("src/auth/login.ts", "auth"), @("lib/Authentication/x.cs", "auth"), @("auth.ts", "auth"), @("src/auth.config.js", "auth"), @("src\auth\win.ts", "auth"), @("src/oauth/x.ts", ""), @("author.md", ""), @("src/authority.ts", ""),
+    @("src/payments/charge.ts", "payments"), @("BillingPage.tsx", "payments"), @("lib/stripe.js", "payments"), @("src/payment-utils/x.js", "payments"),
+    @("certs/client.P12", "secrets"), @("store.pfx", "secrets"), @("config/credentials.json", "secrets"), @(".ssh/id_rsa", "secrets"), @("id_ed25519", "secrets"), @(".ssh/id_rsa.pub", ""), @("credentials.example.json", ""),
+    @("db/migrate/20260101_add.rb", "database"), @("alembic/versions/abc.py", "database"), @("src/migration/x.ts", "database"), @("src/migrator.ts", ""),
+    @("src/authorization/policy.ts", "auth"), @("src/authorizer.ts", ""),
+    @("src/app.js", ""), @("README.md", ""), @("scripts/handoff.ps1", "")
+)
+if ($tpFns.Count -eq $tpWanted.Count) {
+    $tpTableMiss = @($tpPathTable | Where-Object { (Get-SensitivePathArea -Path $_[0]) -cne $_[1] } | ForEach-Object { "$($_[0]) -> '$(Get-SensitivePathArea -Path $_[0])', want '$($_[1])'" })
+    Check "the sensitive-path table decides every listed path as documented" ($tpTableMiss.Count -eq 0) ($tpTableMiss -join "; ")
+}
+$tpBash = Get-Command bash -ErrorAction SilentlyContinue
+if ($null -eq $tpBash) {
+    Write-Host "  SKIP  sensitive-path parity with handoff.sh: no bash interpreter on this machine"
+} else {
+    $tpShSrc = [System.IO.File]::ReadAllText((Join-Path $RepoRoot "scripts/handoff.sh"))
+    if ($tpShSrc -match '(?ms)^_sensitive_path_area\(\) \{.*?^\}') {
+        $tpShFn = Join-Path $FixtureRoot "tp-sensitive.sh"
+        $tpShPaths = Join-Path $FixtureRoot "tp-sensitive-paths.txt"
+        $tpShRun = Join-Path $FixtureRoot "tp-sensitive-run.sh"
+        $tpUtf8 = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($tpShFn, ($Matches[0] -replace "`r", "") + "`n", $tpUtf8)
+        [System.IO.File]::WriteAllText($tpShPaths, ((@($tpPathTable | ForEach-Object { $_[0] }) -join "`n") + "`n"), $tpUtf8)
+        [System.IO.File]::WriteAllText($tpShRun, "set -euo pipefail`n. `"`$1`"`nwhile IFS= read -r p; do printf '%s\t%s\n' `"`$p`" `"`$(_sensitive_path_area `"`$p`")`"; done < `"`$2`"`n", $tpUtf8)
+        $r = Invoke-TpProcess -FilePath $tpBash.Source -ArgumentList @(($tpShRun -replace '\\', '/'), ($tpShFn -replace '\\', '/'), ($tpShPaths -replace '\\', '/')) -WorkDir $FixtureRoot -TimeoutSec 60
+        $tpShMiss = @()
+        $tpShLines = @($r.Out -split "`r?`n" | Where-Object { $_ -ne "" })
+        for ($i = 0; $i -lt $tpPathTable.Count; $i++) {
+            $want = "$($tpPathTable[$i][0])`t$($tpPathTable[$i][1])"
+            if ($i -ge $tpShLines.Count -or $tpShLines[$i] -cne $want) { $tpShMiss += "$($tpPathTable[$i][0]) -> [$(if ($i -lt $tpShLines.Count) { $tpShLines[$i] })]" }
+        }
+        Check "handoff.sh's _sensitive_path_area decides every listed path as handoff.ps1 does" (($r.Code -eq 0) -and ($tpShMiss.Count -eq 0)) "code=$($r.Code) $($tpShMiss -join '; ') $($r.Out)"
+    } else {
+        Check "handoff.sh has a _sensitive_path_area function" $false
+    }
+}
+
+# --- The level shown, raised by a sensitive path, and never lowered while forced ---
+$tpForced = New-TpFixture -Handoff (New-TpHandoff -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -ChangedFiles "- supabase/migrations/007.sql") -Files @("supabase/migrations/007.sql")
+$r = Invoke-TpHandoff -WorkDir $tpForced -Arguments @("status")
+Check "status says why the level is critical: 'Task Preset: critical (required: <path>)'" (($r.Code -eq 0) -and ($r.Out -match "(?m)^Task Preset:  critical \(required: supabase/migrations/007\.sql\)\r?$")) "code=$($r.Code) $($r.Out)"
+$tpUndeclared = New-TpFixture -Handoff (New-TpHandoff -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -ChangedFiles "- src/app.js") -Files @("src/app.js", "supabase/seed.sql")
+$r = Invoke-TpHandoff -WorkDir $tpUndeclared -Arguments @("status")
+Check "a sensitive path git status shows but Changed Files does not declare still raises the level" ($r.Out -match "(?m)^Task Preset:  critical \(required: supabase/seed\.sql\)\r?$") $r.Out
+# A staged rename OUT of a sensitive area counts by its old path: the commit deletes it there.
+foreach ($tpRen in @(@("src/auth/guard.ts", "src/guard.ts"), @("supabase/migrations/007.sql", "notes/007.sql.txt"))) {
+    $tpRenFx = New-TpFixture -Handoff (New-TpHandoff -State "REVIEW_DONE" -WaitingFor "User" -ChangedFiles "- $($tpRen[1])") -Files @($tpRen[0])
+    # Git writes CRLF warnings to stderr; under PowerShell 5.1 that must not stop the suite.
+    $tpEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+    try {
+        & git -C $tpRenFx -c core.autocrlf=false add -- $tpRen[0] 2>&1 | Out-Null
+        & git -C $tpRenFx -c core.autocrlf=false -c user.name=T -c user.email=t@example.invalid commit -q -m "sensitive baseline" 2>&1 | Out-Null
+        New-Item -ItemType Directory -Path (Split-Path -Parent (Join-Path $tpRenFx $tpRen[1])) -Force | Out-Null
+        & git -C $tpRenFx -c core.autocrlf=false mv -- $tpRen[0] $tpRen[1] 2>&1 | Out-Null
+    } finally { $ErrorActionPreference = $tpEap }
+    $r = Invoke-TpHandoff -WorkDir $tpRenFx -Arguments @("preset")
+    Check "a staged rename out of $($tpRen[0]) is critical, by its old path" ($r.Out -match ("critical \(required: " + [regex]::Escape($tpRen[0]) + "\)")) "code=$($r.Code) $($r.Out)"
+    $r = Invoke-TpHandoff -WorkDir $tpRenFx -Arguments @("commit-check")
+    Check "commit-check refuses one review for a rename out of $($tpRen[0])" (($r.Code -eq 1) -and ($r.Out -match "Reason: Critical task")) "code=$($r.Code) $($r.Out)"
+}
+$tpHash = Get-TpHash -Dir $tpForced -Rel "AI_HANDOFF.md"
+$r = Invoke-TpHandoff -WorkDir $tpForced -Arguments @("preset", "-Set", "standard", "-Yes")
+Check "preset -Set standard is refused while the task touches a sensitive area, and changes nothing" (($r.Code -eq 1) -and ($r.Out -match "preset: blocked") -and ($r.Out -match "nothing lowers it while that is so") -and ((Get-TpHash -Dir $tpForced -Rel "AI_HANDOFF.md") -eq $tpHash)) "code=$($r.Code) $($r.Out)"
+$tpDbAuth = New-TpFixture -Handoff (New-TpHandoff -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -ChangedFiles "- src/app.js" -StatusExtra "- Authorized Operations: database") -Files @("src/app.js")
+$r = Invoke-TpHandoff -WorkDir $tpDbAuth -Arguments @("status")
+Check "'Authorized Operations: database' makes the task critical" ($r.Out -match "(?m)^Task Preset:  critical \(required: Authorized Operations: database\)\r?$") $r.Out
+$tpStd = New-TpFixture -Handoff (New-TpHandoff -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -ChangedFiles "- src/app.js" -StatusExtra "- Authorized Operations: none") -Files @("src/app.js")
+$r = Invoke-TpHandoff -WorkDir $tpStd -Arguments @("preset")
+Check "preset with no -Set shows the level, says no line is standard, and exits 0" (($r.Code -eq 0) -and ($r.Out -match "(?m)^Task Preset: standard\r?$") -and ($r.Out -match "no line \(standard\)")) "code=$($r.Code) $($r.Out)"
+$tpHash = Get-TpHash -Dir $tpStd -Rel "AI_HANDOFF.md"
+$r = Invoke-TpHandoff -WorkDir $tpStd -Arguments @("preset", "-Set", "urgent", "-Yes")
+Check "preset -Set refuses a value it does not know and changes nothing" (($r.Code -eq 1) -and ($r.Out -match "-Set must be standard or critical") -and ((Get-TpHash -Dir $tpStd -Rel "AI_HANDOFF.md") -eq $tpHash)) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $tpStd -Arguments @("preset", "-Set", "critical", "-Yes")
+$tpStatusText = Get-TpStatus -Dir $tpStd
+Check "preset -Set critical writes one Task Preset line, keeps the authorization and the state" (($r.Code -eq 0) -and ($r.Out -match "preset: applied") -and ($tpStatusText -match "(?m)^- Task Preset: critical\r?$") -and ($tpStatusText -match "(?m)^- Authorized Operations: none\r?$") -and ($tpStatusText -match "(?m)^- State: READY_FOR_IMPLEMENTATION\r?$") -and ($tpStatusText -match "(?m)^- Current Task: tp critical task\r?$")) "code=$($r.Code) $($r.Out) [$tpStatusText]"
+$r = Invoke-TpHandoff -WorkDir $tpStd -Arguments @("preset", "-Set", "standard", "-Yes")
+Check "a declared level the task does not require can be lowered again" (($r.Code -eq 0) -and ((Get-TpStatus -Dir $tpStd) -match "(?m)^- Task Preset: standard\r?$")) "code=$($r.Code) $($r.Out)"
+$tpRun = New-TpFixture -Handoff (New-TpHandoff -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -ChangedFiles "- src/app.js") -Files @("src/app.js")
+$tpSelf = Get-Process -Id $PID
+[System.IO.File]::WriteAllText((Join-Path $tpRun "HANDOFF_RUN.json"), ('{"processId":' + $PID + ',"startTicks":' + $tpSelf.StartTime.ToUniversalTime().Ticks + ',"kind":"Implementer","startedUtc":"2026-01-01T00:00:00Z","budgetUsd":0,"timeoutSec":0}'), (New-Object System.Text.UTF8Encoding($false)))
+$tpHash = Get-TpHash -Dir $tpRun -Rel "AI_HANDOFF.md"
+$r = Invoke-TpHandoff -WorkDir $tpRun -Arguments @("preset", "-Set", "critical", "-Yes")
+Check "preset -Set is refused while a turn runs" (($r.Code -eq 1) -and ($r.Out -match "a turn is running") -and ((Get-TpHash -Dir $tpRun -Rel "AI_HANDOFF.md") -eq $tpHash)) "code=$($r.Code) $($r.Out)"
+Remove-Item -LiteralPath (Join-Path $tpRun "HANDOFF_RUN.json") -Force -ErrorAction SilentlyContinue
+
+# --- A broken declaration refuses review, commit and release ---
+$tpDup = New-TpFixture -Handoff (New-TpHandoff -ChangedFiles "- src/app.js" -StatusExtra "- Task Preset: standard`n- Task Preset: standard") -Files @("src/app.js")
+$r = Invoke-TpHandoff -WorkDir $tpDup -Arguments @("review-check") -Env @{ CODEX_CLI = $tpFakeCodex }
+Check "two Task Preset lines make review-check refuse and name the fix" (($r.Code -eq 1) -and ($r.Out -match "declares 'Task Preset:' 2 times") -and ($r.Out -match "preset -Set <standard\|critical>")) "code=$($r.Code) $($r.Out)"
+$tpBad = New-TpFixture -Handoff (New-TpHandoff -ChangedFiles "- src/app.js" -StatusExtra "- Task Preset: urgent") -Files @("src/app.js")
+$tpPrompt = New-TpPromptPath
+$r = Invoke-TpHandoff -WorkDir $tpBad -Arguments @("review-run", "-Yes") -Env (Get-TpEnv -Prompt $tpPrompt)
+Check "an unknown Task Preset value makes review-run refuse before any Reviewer runs" (($r.Code -eq 1) -and ($r.Out -match "The value must be standard or critical") -and (-not (Test-Path -LiteralPath $tpPrompt))) "code=$($r.Code) $($r.Out)"
+$tpDupDone = New-TpFixture -Handoff (New-TpHandoff -State "REVIEW_DONE" -WaitingFor "User" -ChangedFiles "- src/app.js" -StatusExtra "- Task Preset: critical`n- Task Preset: critical") -Files @("src/app.js")
+$r = Invoke-TpHandoff -WorkDir $tpDupDone -Arguments @("commit-check")
+Check "two Task Preset lines make commit-check refuse" (($r.Code -eq 1) -and ($r.Out -match "Reason: AI_HANDOFF.md Status declares 'Task Preset:' 2 times")) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $tpDupDone -Arguments @("release-check", "-Version", "v9.9.9")
+Check "two Task Preset lines make release-check refuse" (($r.Code -eq 1) -and ($r.Out -match "Reason: AI_HANDOFF.md Status declares 'Task Preset:' 2 times")) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $tpDupDone -Arguments @("preset", "-Set", "critical", "-Yes")
+Check "preset -Set repairs two Task Preset lines into one" (($r.Code -eq 0) -and (@([regex]::Matches((Get-TpStatus -Dir $tpDupDone), '(?m)^- Task Preset:')).Count -eq 1)) "code=$($r.Code) $($r.Out)"
+
+# --- A REVIEW_DONE set by hand does not count for a critical task ---
+$tpHand = New-TpFixture -Handoff (New-TpHandoff -State "REVIEW_DONE" -WaitingFor "User")
+$r = Invoke-TpHandoff -WorkDir $tpHand -Arguments @("commit-check")
+Check "commit-check refuses a critical task whose REVIEW_DONE was set by hand" (($r.Code -eq 1) -and ($r.Out -match "Reason: Critical task, review pass 1 of 2 \(code\): there is no harness review capture") -and ($r.Out -match "Reason: Critical task, review pass 2 of 2 \(security\): there is no harness capture of the security review")) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $tpHand -Arguments @("release-check", "-Version", "v9.9.9")
+Check "release-check refuses it too" (($r.Code -eq 1) -and ($r.Out -match "Reason: Critical task, review pass 1 of 2 \(code\)")) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $tpHand -Arguments @("status")
+Check "status does not offer the commit commit-check refuses" ($r.Out -match "(?m)^Commit:       Blocked - commit-check refuses this REVIEW_DONE until the task's level is satisfied") $r.Out
+$r = Invoke-TpHandoff -WorkDir $tpHand -Arguments @("work")
+Check "work names the two harness reviews instead of a commit" (($r.Out -match "this task is critical, and it needs two reviews from the harness") -and ($r.Out -notmatch "commit-approved -Message")) $r.Out
+$tpDeclared = New-TpFixture -Handoff (New-TpHandoff -State "REVIEW_DONE" -WaitingFor "User" -ChangedFiles "- src/app.js" -StatusExtra "- Task Preset: critical") -Files @("src/app.js")
+$r = Invoke-TpHandoff -WorkDir $tpDeclared -Arguments @("commit-check")
+Check "a declared critical task with no sensitive path is refused the same way" (($r.Code -eq 1) -and ($r.Out -match "Critical task, review pass 1 of 2 \(code\)") -and ($r.Out -match "(?m)^Task Preset:\s+critical\r?$")) "code=$($r.Code) $($r.Out)"
+
+# --- The two passes, end to end, under separate-tool ---
+$tpFlow = New-TpFixture -Handoff (New-TpHandoff -StatusExtra "- Authorized Operations: none")
+$tpPrompt1 = New-TpPromptPath
+$r = Invoke-TpHandoff -WorkDir $tpFlow -Arguments @("review-run", "-Yes") -Env (Get-TpEnv -Prompt $tpPrompt1)
+$tpP1 = Get-TpPrompt -Path $tpPrompt1
+$tpJsonl = Get-TpText -Dir $tpFlow -Rel "REVIEW.jsonl"
+Check "a critical task's first review-run is the code pass, and its prompt says the level and the pass" (($r.Code -eq 0) -and ($tpP1 -match "This task's Task Preset is critical \(required: db/migrations/001\.sql\)\. This is review pass 1 of 2, the code review") -and ($tpP1 -match "Read-only code review\.") -and ($r.Out -match "CRITICAL TASK: critical \(required: db/migrations/001\.sql\)")) "code=$($r.Code) $($r.Out)"
+Check "the code pass leaves a harness record under separate-tool" ((([regex]::Matches($tpJsonl, '(?m)^\{"handoffReviewEvidence":1,')).Count -eq 1) -and ($tpJsonl -match '"kind":"code"')) $tpJsonl
+$r = Invoke-TpHandoff -WorkDir $tpFlow -Arguments @("review-apply", "-Yes")
+$tpStatusText = Get-TpStatus -Dir $tpFlow
+$tpLu = Get-TpLastUpdate -Dir $tpFlow
+Check "an approved code pass keeps the task READY_FOR_REVIEW / Waiting For: Reviewer" (($r.Code -eq 0) -and ($tpStatusText -match "(?m)^- State: READY_FOR_REVIEW\r?$") -and ($tpStatusText -match "(?m)^- Waiting For: Reviewer\r?$") -and ($tpLu -match "(?m)^- Review Pass: code \(1 of 2\)\r?$") -and ($tpLu -match "(?m)^- Capture SHA-256: [0-9a-f]{64}\r?$")) "code=$($r.Code) $($r.Out) [$tpStatusText]"
+Check "Authorized Operations survives review-apply" ($tpStatusText -match "(?m)^- Authorized Operations: none\r?$") $tpStatusText
+$r = Invoke-TpHandoff -WorkDir $tpFlow -Arguments @("commit-check")
+Check "commit-check refuses after the code pass alone" ($r.Code -eq 1) "code=$($r.Code)"
+# The real attempt: State set to REVIEW_DONE by hand after the code pass alone.
+$tpFlowSaved = Get-TpText -Dir $tpFlow -Rel "AI_HANDOFF.md"
+[System.IO.File]::WriteAllText((Join-Path $tpFlow "AI_HANDOFF.md"), ($tpFlowSaved -replace "- State: READY_FOR_REVIEW", "- State: REVIEW_DONE" -replace "- Waiting For: Reviewer", "- Waiting For: User"))
+$r = Invoke-TpHandoff -WorkDir $tpFlow -Arguments @("commit-check")
+Check "commit-check refuses a REVIEW_DONE set by hand after the code pass alone, naming the missing security pass" (($r.Code -eq 1) -and ($r.Out -match "Reason: Critical task, review pass 2 of 2 \(security\)") -and ($r.Out -notmatch "review pass 1 of 2 \(code\)")) "code=$($r.Code) $($r.Out)"
+[System.IO.File]::WriteAllText((Join-Path $tpFlow "AI_HANDOFF.md"), $tpFlowSaved)
+$tpCodeCapture = Get-TpHash -Dir $tpFlow -Rel "REVIEW_LAST.md"
+$tpCodeJsonl = Get-TpHash -Dir $tpFlow -Rel "REVIEW.jsonl"
+$tpPrompt2 = New-TpPromptPath
+$r = Invoke-TpHandoff -WorkDir $tpFlow -Arguments @("review-run", "-Yes") -Env (Get-TpEnv -Prompt $tpPrompt2)
+$tpP2 = Get-TpPrompt -Path $tpPrompt2
+$tpSecJsonl = Get-TpText -Dir $tpFlow -Rel "REVIEW_SECURITY.jsonl"
+Check "the next review-run works out by itself that the security pass is next, with its own prompt" (($r.Code -eq 0) -and ($tpP2 -match "Read-only SECURITY review, pass 2 of 2") -and ($tpP2 -match "row-level security") -and ($tpP2 -match [regex]::Escape("db/migrations/001.sql = " + (Get-TpHash -Dir $tpFlow -Rel "db/migrations/001.sql").ToLowerInvariant())) -and ($tpP2 -notmatch "Read-only code review\.")) "code=$($r.Code) $($r.Out)"
+Check "the security pass captures to its own files and leaves the code pass's capture and record alone" ((Test-Path -LiteralPath (Join-Path $tpFlow "REVIEW_SECURITY_LAST.md")) -and ($tpSecJsonl -match '"kind":"security"') -and ((Get-TpHash -Dir $tpFlow -Rel "REVIEW_LAST.md") -eq $tpCodeCapture) -and ((Get-TpHash -Dir $tpFlow -Rel "REVIEW.jsonl") -eq $tpCodeJsonl)) $tpSecJsonl
+$r = Invoke-TpHandoff -WorkDir $tpFlow -Arguments @("review-apply", "-Yes")
+$tpStatusText = Get-TpStatus -Dir $tpFlow
+$tpLu = Get-TpLastUpdate -Dir $tpFlow
+Check "an approved security pass reaches REVIEW_DONE and records both passes" (($r.Code -eq 0) -and ($tpStatusText -match "(?m)^- State: REVIEW_DONE\r?$") -and ($tpLu -match "(?m)^- Review Pass: security \(2 of 2\)\r?$") -and ($tpLu -match "(?m)^- Capture SHA-256: [0-9a-f]{64}\r?$") -and ($tpLu -match "(?m)^- Harness Record SHA-256: [0-9a-f]{64}\r?$") -and ($tpLu -match "(?m)^- Security Capture SHA-256: [0-9a-f]{64}\r?$") -and ($tpLu -match "(?m)^- Security Harness Record SHA-256: [0-9a-f]{64}\r?$")) "code=$($r.Code) $($r.Out) [$tpLu]"
+$r = Invoke-TpHandoff -WorkDir $tpFlow -Arguments @("commit-check")
+Check "commit-check accepts a critical task with both passes approved for the same bytes" (($r.Code -eq 0) -and ($r.Out -match "Critical review:\s+both passes approved for these bytes") -and ($r.Out -match "commit-check: ready for explicit authorization")) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $tpFlow -Arguments @("release-check", "-Version", "v9.9.9")
+Check "release-check raises no review objection to both passes" (($r.Out -notmatch "Reason: Critical task") -and ($r.Out -match "Release package dist/")) $r.Out
+[System.IO.File]::WriteAllText((Join-Path $tpFlow "REVIEW_SECURITY_LAST.md"), "VERDICT: APPROVED`r`nREVIEWER: Codex`r`nTASK: $tpTask`r`nREASON: edited by hand`r`n")
+$r = Invoke-TpHandoff -WorkDir $tpFlow -Arguments @("commit-check")
+Check "a security capture edited after the run is refused" (($r.Code -eq 1) -and ($r.Out -match "REVIEW_SECURITY_LAST\.md changed after review-run captured it")) "code=$($r.Code) $($r.Out)"
+$tpFlowB = New-TpFixture -Handoff (New-TpHandoff)
+$null = Invoke-TpHandoff -WorkDir $tpFlowB -Arguments @("review-run", "-Yes") -Env (Get-TpEnv -Prompt (New-TpPromptPath))
+$null = Invoke-TpHandoff -WorkDir $tpFlowB -Arguments @("review-apply", "-Yes")
+$null = Invoke-TpHandoff -WorkDir $tpFlowB -Arguments @("review-run", "-Yes") -Env (Get-TpEnv -Prompt (New-TpPromptPath))
+$null = Invoke-TpHandoff -WorkDir $tpFlowB -Arguments @("review-apply", "-Yes")
+[System.IO.File]::WriteAllText((Join-Path $tpFlowB "db/migrations/001.sql"), "-- changed after both reviews`n")
+$r = Invoke-TpHandoff -WorkDir $tpFlowB -Arguments @("commit-check")
+Check "a file changed after both passes is refused" (($r.Code -eq 1) -and ($r.Out -match "these files changed after the harness review read them: db/migrations/001\.sql")) "code=$($r.Code) $($r.Out)"
+
+# A rejection in the security pass sends the task back, and both passes run again.
+$tpRej = New-TpFixture -Handoff (New-TpHandoff -StatusExtra "- Authorized Operations: none")
+$null = Invoke-TpHandoff -WorkDir $tpRej -Arguments @("review-run", "-Yes") -Env (Get-TpEnv -Prompt (New-TpPromptPath))
+$null = Invoke-TpHandoff -WorkDir $tpRej -Arguments @("review-apply", "-Yes")
+$null = Invoke-TpHandoff -WorkDir $tpRej -Arguments @("review-run", "-Yes") -Env (Get-TpEnv -Verdict "BLOCKED" -Prompt (New-TpPromptPath))
+$r = Invoke-TpHandoff -WorkDir $tpRej -Arguments @("review-apply", "-Yes")
+$tpStatusText = Get-TpStatus -Dir $tpRej
+$tpLu = Get-TpLastUpdate -Dir $tpRej
+Check "a BLOCKED security pass returns the task to the Implementer and drops the code pass's lines" (($r.Code -eq 0) -and ($tpStatusText -match "(?m)^- State: READY_FOR_IMPLEMENTATION\r?$") -and ($tpLu -match "(?m)^- Verdict: BLOCKED\r?$") -and ($tpLu -notmatch "(?m)^- Capture SHA-256:") -and ($tpStatusText -match "(?m)^- Authorized Operations: none\r?$")) "code=$($r.Code) $($r.Out) [$tpLu]"
+$tpRejText = (Get-TpText -Dir $tpRej -Rel "AI_HANDOFF.md") -replace "- State: READY_FOR_IMPLEMENTATION", "- State: READY_FOR_REVIEW" -replace "- Waiting For: Implementer", "- Waiting For: Reviewer"
+[System.IO.File]::WriteAllText((Join-Path $tpRej "AI_HANDOFF.md"), $tpRejText)
+$tpPrompt3 = New-TpPromptPath
+$r = Invoke-TpHandoff -WorkDir $tpRej -Arguments @("review-run", "-Yes") -Env (Get-TpEnv -Prompt $tpPrompt3)
+Check "after a security rejection the next review-run is the code pass again, even for unchanged bytes" (($r.Code -eq 0) -and ((Get-TpPrompt -Path $tpPrompt3) -match "This is review pass 1 of 2, the code review") -and (-not (Test-Path -LiteralPath (Join-Path $tpRej "REVIEW_SECURITY_LAST.md")))) "code=$($r.Code) $($r.Out)"
+$tpRej2 = New-TpFixture -Handoff (New-TpHandoff)
+$null = Invoke-TpHandoff -WorkDir $tpRej2 -Arguments @("review-run", "-Yes") -Env (Get-TpEnv -Verdict "BLOCKED" -Prompt (New-TpPromptPath))
+$r = Invoke-TpHandoff -WorkDir $tpRej2 -Arguments @("review-apply", "-Yes")
+Check "a BLOCKED code pass returns the task to the Implementer" (($r.Code -eq 0) -and ((Get-TpStatus -Dir $tpRej2) -match "(?m)^- State: READY_FOR_IMPLEMENTATION\r?$")) "code=$($r.Code) $($r.Out)"
+$tpEdit = New-TpFixture -Handoff (New-TpHandoff)
+$null = Invoke-TpHandoff -WorkDir $tpEdit -Arguments @("review-run", "-Yes") -Env (Get-TpEnv -Prompt (New-TpPromptPath))
+$null = Invoke-TpHandoff -WorkDir $tpEdit -Arguments @("review-apply", "-Yes")
+[System.IO.File]::WriteAllText((Join-Path $tpEdit "db/migrations/001.sql"), "-- edited after the code pass`n")
+$tpPrompt4 = New-TpPromptPath
+$r = Invoke-TpHandoff -WorkDir $tpEdit -Arguments @("review-run", "-Yes") -Env (Get-TpEnv -Prompt $tpPrompt4)
+Check "a file edited after an approved code pass sends the next review back to the code pass" (($r.Code -eq 0) -and ((Get-TpPrompt -Path $tpPrompt4) -match "This is review pass 1 of 2, the code review")) "code=$($r.Code) $($r.Out)"
+
+# loop -IncludeReviewer runs both passes when it has the turns, and stops between them when not.
+$tpLoop = New-TpFixture -Handoff (New-TpHandoff)
+$r = Invoke-TpHandoff -WorkDir $tpLoop -Arguments @("loop", "-IncludeReviewer", "-Yes", "-MaxTurns", "2") -Env (Get-TpEnv -Prompt (New-TpPromptPath))
+Check "loop -IncludeReviewer with two turns runs the code and the security pass and stops at REVIEW_DONE" (($r.Code -eq 0) -and ((Get-TpStatus -Dir $tpLoop) -match "(?m)^- State: REVIEW_DONE\r?$") -and (Test-Path -LiteralPath (Join-Path $tpLoop "REVIEW_SECURITY_LAST.md"))) "code=$($r.Code) $($r.Out)"
+$tpLoop1 = New-TpFixture -Handoff (New-TpHandoff)
+$r = Invoke-TpHandoff -WorkDir $tpLoop1 -Arguments @("loop", "-IncludeReviewer", "-Yes", "-MaxTurns", "1") -Env (Get-TpEnv -Prompt (New-TpPromptPath))
+Check "loop -IncludeReviewer with one turn stops after the code pass, before the security pass" (($r.Code -eq 0) -and ((Get-TpStatus -Dir $tpLoop1) -match "(?m)^- State: READY_FOR_REVIEW\r?$") -and ($r.Out -match "MaxTurns \(1\) reached before the Reviewer turn") -and (-not (Test-Path -LiteralPath (Join-Path $tpLoop1 "REVIEW_SECURITY_LAST.md")))) "code=$($r.Code) $($r.Out)"
+
+# The security pass under one tool in both roles: it follows the code pass's apply record.
+$tpSoloRoles = "# Role Assignment`n`n## Current Binding`n`n| Role | Tool |`n|---|---|`n| Master | Codex |`n| Reviewer | Codex |`n| Implementer | Codex |`n`nReview Independence: fresh-context`n"
+$tpSolo = New-TpFixture -Handoff (New-TpHandoff -Implementer "Codex" -Reviewer "Codex" -Actor "- Actor: Codex (Implementer)") -Roles $tpSoloRoles
+$null = Invoke-TpHandoff -WorkDir $tpSolo -Arguments @("review-run", "-Yes") -Env (Get-TpEnv -Prompt (New-TpPromptPath))
+$null = Invoke-TpHandoff -WorkDir $tpSolo -Arguments @("review-apply", "-Yes")
+$tpPrompt5 = New-TpPromptPath
+$r = Invoke-TpHandoff -WorkDir $tpSolo -Arguments @("review-run", "-Yes") -Env (Get-TpEnv -Prompt $tpPrompt5)
+Check "under fresh-context the security pass follows the code pass's review-apply record" (($r.Code -eq 0) -and ((Get-TpPrompt -Path $tpPrompt5) -match "Read-only SECURITY review, pass 2 of 2")) "code=$($r.Code) $($r.Out)"
+$null = Invoke-TpHandoff -WorkDir $tpSolo -Arguments @("review-apply", "-Yes")
+$r = Invoke-TpHandoff -WorkDir $tpSolo -Arguments @("commit-check")
+Check "under fresh-context commit-check accepts both passes" (($r.Code -eq 0) -and ($r.Out -match "commit-check: ready for explicit authorization")) "code=$($r.Code) $($r.Out)"
+
+# --- Every other writer keeps the lines, and a new task starts without them ---
+$tpMasterCap = "MASTER_RECOMMENDATION: READY_FOR_IMPLEMENTATION`nWAITING_FOR: Implementer`nIMPLEMENTER: Claude Code`nREVIEWER: Codex`nTASK: tp master task`nMODEL_PROFILE: standard`nTASK_PRESET: critical`nREASON: it touches payments"
+$tpM1 = New-MasterApplyFixture -Capture $tpMasterCap -CurrentTask "tp master task"
+$r = Invoke-TpHandoff -WorkDir $tpM1 -Arguments @("master-apply", "-Yes")
+Check "master-apply writes the Master's TASK_PRESET: critical into Status" (($r.Code -eq 0) -and ((Get-TpStatus -Dir $tpM1) -match "(?m)^- Task Preset: critical\r?$") -and ($r.Out -match "Task preset:\s+critical \(proposed by the Master")) "code=$($r.Code) $($r.Out)"
+$tpM2 = New-MasterApplyFixture -Capture ($tpMasterCap -replace "TASK_PRESET: critical", "TASK_PRESET: standard") -CurrentTask "tp master task"
+$tpM2Path = Join-Path $tpM2 "AI_HANDOFF.md"
+[System.IO.File]::WriteAllText($tpM2Path, ([System.IO.File]::ReadAllText($tpM2Path) -replace "(- Current Task: tp master task)", "`$1`r`n- Task Preset: critical`r`n- Authorized Operations: none"))
+$r = Invoke-TpHandoff -WorkDir $tpM2 -Arguments @("master-apply", "-Yes")
+$tpStatusText = Get-TpStatus -Dir $tpM2
+Check "master-apply never lowers a level the user raised, and keeps the authorization" (($r.Code -eq 0) -and ($tpStatusText -match "(?m)^- Task Preset: critical\r?$") -and ($tpStatusText -match "(?m)^- Authorized Operations: none\r?$") -and ($tpStatusText -match "(?m)^- State: READY_FOR_IMPLEMENTATION\r?$")) "code=$($r.Code) $($r.Out) [$tpStatusText]"
+$tpM3 = New-MasterApplyFixture -Capture ($tpMasterCap -replace "TASK_PRESET: critical", "TASK_PRESET: urgent") -CurrentTask "tp master task"
+$tpHash = Get-TpHash -Dir $tpM3 -Rel "AI_HANDOFF.md"
+$r = Invoke-TpHandoff -WorkDir $tpM3 -Arguments @("master-apply", "-Yes")
+Check "master-apply refuses a TASK_PRESET it does not know" (($r.Code -eq 1) -and ($r.Out -match "TASK_PRESET must be exactly standard or critical") -and ((Get-TpHash -Dir $tpM3 -Rel "AI_HANDOFF.md") -eq $tpHash)) "code=$($r.Code) $($r.Out)"
+$tpM4 = New-MasterApplyFixture -Capture ($tpMasterCap -replace "TASK_PRESET: critical`n", "") -CurrentTask "tp master task"
+$r = Invoke-TpHandoff -WorkDir $tpM4 -Arguments @("master-apply", "-Yes")
+Check "a seven-line capture from before this version still applies, at standard" (($r.Code -eq 0) -and ((Get-TpStatus -Dir $tpM4) -notmatch "Task Preset")) "code=$($r.Code) $($r.Out)"
+Check "the Master prompt asks for eight lines, TASK_PRESET the seventh" (($tpSrc -match "End your reply with a recommendation block of EXACTLY eight lines") -and ($tpSrc -match [regex]::Escape("Line 7 must be 'TASK_PRESET: ' followed by exactly one of standard or critical.")) -and ($tpSrc -match [regex]::Escape("Line 8 must be 'REASON: '")))
+
+$tpTn = New-TpFixture -Handoff (New-TpHandoff -State "REVIEW_DONE" -WaitingFor "User" -ChangedFiles "- None yet" -StatusExtra "- Task Preset: critical`n- Authorized Operations: database") -Files @()
+$r = Invoke-TpHandoff -WorkDir $tpTn -Arguments @("task-next", "-NextTask", "tp the next task", "-Yes")
+$tpStatusText = Get-TpStatus -Dir $tpTn
+Check "task-next opens the new task at standard and with no authorization" (($r.Code -eq 0) -and ($tpStatusText -match "(?m)^- Current Task: tp the next task\r?$") -and ($tpStatusText -notmatch "Task Preset|Authorized Operations")) "code=$($r.Code) $($r.Out) [$tpStatusText]"
+$tpSt = New-TpFixture -Handoff (New-TpHandoff -State "REVIEW_DONE" -WaitingFor "User" -ChangedFiles "- None yet" -StatusExtra "- Task Preset: critical`n- Authorized Operations: database") -Files @()
+$r = Invoke-TpHandoff -WorkDir $tpSt -Arguments @("start", "tp a new request")
+$tpStatusText = Get-TpStatus -Dir $tpSt
+Check "start opens the new task at standard and with no authorization" (($tpStatusText -match "(?m)^- Current Task: tp a new request\r?$") -and ($tpStatusText -match "(?m)^- State: NEEDS_ANALYSIS\r?$") -and ($tpStatusText -notmatch "Task Preset|Authorized Operations")) "code=$($r.Code) $($r.Out) [$tpStatusText]"
+
+# The recovery writer: an interrupted Reviewer correction moved back to review keeps both lines.
+$tpRecBin = Join-Path $FixtureRoot "fake-npx-tp-recovery"
+New-Item -ItemType Directory -Path $tpRecBin -Force | Out-Null
+[System.IO.File]::WriteAllText((Join-Path $tpRecBin "npx.cmd"), "@echo off`r`nif `"%~1`"==`"--version`" goto version`r`nif `"%~2`"==`"--version`" goto version`r`nif `"%~3`"==`"--version`" goto version`r`necho corrected> `"%TP_CORRECTION_FILE%`"`r`nexit /b 9`r`n:version`r`necho claude-code-test`r`nexit /b 0`r`n", (New-Object System.Text.ASCIIEncoding))
+$tpRecHandoff = "# AI Handoff`n`n## Status`n- State: READY_FOR_IMPLEMENTATION`n- Waiting For: Implementer`n- Last Updated By: Reviewer`n- Last Updated At: 2026-07-15`n- Current Task: Correct the reviewed approved file`n- Task Preset: critical`n- Authorized Operations: none`n`n## Last Update`n- Actor: Reviewer (Codex)`n- Date: 2026-07-15`n- Verdict: BLOCKED`n- Reason: approved.txt still needs one focused correction.`n`n## Task Actors`n- Implementer: Claude Code`n- Reviewer: Codex`n`n## Changed Files`n- approved.txt`n`n## Verification`n- Tests: not run`n`n## Next Recommended Step`n- Implementer: correct approved.txt, then return it to Reviewer.`n"
+$tpRec = New-Fixture -Files @{ "AI_HANDOFF.md" = $tpRecHandoff; ".ai/roles/ROLE_ASSIGNMENT.md" = $DefaultRoles; "approved.txt" = "baseline" } -InitGit
+Initialize-FixtureGitBaseline -Dir $tpRec
+[System.IO.File]::WriteAllText((Join-Path $tpRec "approved.txt"), "review rejected`n")
+$r = Invoke-TpHandoff -WorkDir $tpRec -Arguments @("loop", "-Yes", "-MaxTurns", "1", "-TimeoutSeconds", "30") -Env @{ Path = ($tpRecBin + [System.IO.Path]::PathSeparator + $env:Path); TP_CORRECTION_FILE = (Join-Path $tpRec "approved.txt") }
+$tpStatusText = Get-TpStatus -Dir $tpRec
+Check "the interrupted-correction recovery keeps Task Preset and Authorized Operations" (($r.Out -match "Automation recovery") -and ($tpStatusText -match "(?m)^- State: READY_FOR_REVIEW\r?$") -and ($tpStatusText -match "(?m)^- Task Preset: critical\r?$") -and ($tpStatusText -match "(?m)^- Authorized Operations: none\r?$")) "code=$($r.Code) $($r.Out) [$tpStatusText]"
+
+# --- The roles window: a Depth row that runs preset and holds no rule ---
+$tpWinFns = @($tpAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and (@("ConvertTo-PowerShellLiteral", "New-RolesWindowScript") -contains $n.Name) }, $true))
+. ([scriptblock]::Create(($tpWinFns | ForEach-Object { $_.Extent.Text }) -join "`n`n"))
+$tpWin = New-RolesWindowScript -WorkDir "C:\work\plain" -HandoffScript "C:\tools\handoff.ps1" -BackgroundMarker "HANDOFF_BACKGROUND.json" -WindowMarker "HANDOFF_UI_WINDOW.json"
+$tpWinPath = Join-Path $FixtureRoot "tp-roles-window.ps1"
+[System.IO.File]::WriteAllText($tpWinPath, $tpWin, (New-Object System.Text.UTF8Encoding($true)))
+$tpWinTokens = $null
+$tpWinErrors = $null
+[void][System.Management.Automation.Language.Parser]::ParseFile($tpWinPath, [ref]$tpWinTokens, [ref]$tpWinErrors)
+Check "the indicator script with the Depth row parses with zero errors" ($tpWinErrors.Count -eq 0) (($tpWinErrors | ForEach-Object { $_.Message }) -join "; ")
+Check "the Depth row reads the level from 'handoff.ps1 preset' and changes it with 'preset -Set ... -Yes'" (($tpWin -match [regex]::Escape("`$depthName.Text = 'Depth'")) -and ($tpWin -match [regex]::Escape("`$depthButton.Text = 'change'")) -and ($tpWin -match [regex]::Escape("'`" preset'")) -and ($tpWin -match [regex]::Escape("-File `$handoff preset -Set `$next -Yes")))
+Check "the Depth row shows 'critical (required)' and locks its button when the command says the level is forced" (($tpWin -match [regex]::Escape("elseif (`$script:depthForced) { 'critical (required)' }")) -and ($tpWin -match [regex]::Escape("`$depthButton.Enabled = ((`$script:depthLevel -ne '') -and -not `$script:depthForced)")))
+Check "the Depth button is locked while a turn runs" ($tpWin -match [regex]::Escape("`$setupButton.Enabled = `$false`r`n        `$depthButton.Enabled = `$false"))
+Check "the window writes no project file for the level: the command does" (($tpWin -notmatch "Task Preset: critical") -and (@([regex]::Matches($tpWin, 'WriteAllText\(')).Count -eq 1))
+
+# --- The governing rule: a standard task behaves exactly as in v3.20.0 ---
+if ($tpOldOk) {
+    $tpStdCases = @(
+        @{ Name = "separate-tool"; Roles = $DefaultRoles; Implementer = "Claude Code"; Reviewer = "Codex"; Actor = "- Actor: Test (Implementer)" },
+        @{ Name = "fresh-context, one tool"; Roles = $tpSoloRoles; Implementer = "Codex"; Reviewer = "Codex"; Actor = "- Actor: Codex (Implementer)" }
+    )
+    foreach ($tpCase in $tpStdCases) {
+        $tpNames = @("old", "new")
+        $tpRes = @{}
+        foreach ($tpWho in $tpNames) {
+            $tpScript = if ($tpWho -eq "old") { $tpOldScript } else { $HandoffScript }
+            $tpFx = New-TpFixture -Handoff (New-TpHandoff -Task "tp standard task" -ChangedFiles "- src/app.js" -Implementer $tpCase.Implementer -Reviewer $tpCase.Reviewer -Actor $tpCase.Actor) -Files @("src/app.js") -Roles $tpCase.Roles
+            $tpPr = New-TpPromptPath
+            $tpEnvStd = Get-TpEnv -Prompt $tpPr -Task "tp standard task"
+            $rc = Invoke-TpHandoff -WorkDir $tpFx -Arguments @("review-check") -Env $tpEnvStd -Script $tpScript
+            $rr = Invoke-TpHandoff -WorkDir $tpFx -Arguments @("review-run", "-Yes") -Env $tpEnvStd -Script $tpScript
+            $ra = Invoke-TpHandoff -WorkDir $tpFx -Arguments @("review-apply", "-Yes") -Script $tpScript
+            $rk = Invoke-TpHandoff -WorkDir $tpFx -Arguments @("commit-check") -Script $tpScript
+            $tpRes[$tpWho] = @{
+                Codes = "$($rc.Code)/$($rr.Code)/$($ra.Code)/$($rk.Code)"
+                Prompt = (Get-TpPrompt -Path $tpPr)
+                Handoff = ((Get-TpText -Dir $tpFx -Rel "AI_HANDOFF.md") -replace '(?m)^- Harness Record SHA-256: [0-9a-f]{64}', '- Harness Record SHA-256: <masked>')
+                Jsonl = (Test-Path -LiteralPath (Join-Path $tpFx "REVIEW.jsonl"))
+                Security = (Test-Path -LiteralPath (Join-Path $tpFx "REVIEW_SECURITY_LAST.md"))
+            }
+        }
+        Check "a standard $($tpCase.Name) task: v3.20.0's exit codes for review-check, review-run, review-apply and commit-check" ($tpRes.old.Codes -eq $tpRes.new.Codes) "old=$($tpRes.old.Codes) new=$($tpRes.new.Codes)"
+        Check "a standard $($tpCase.Name) task: v3.20.0's Reviewer prompt, byte for byte" (($tpRes.old.Prompt -ne "") -and ($tpRes.old.Prompt -ceq $tpRes.new.Prompt)) "old=[$($tpRes.old.Prompt)] new=[$($tpRes.new.Prompt)]"
+        Check "a standard $($tpCase.Name) task: v3.20.0's AI_HANDOFF.md after review-apply, and no security pass" (($tpRes.old.Handoff -ceq $tpRes.new.Handoff) -and (-not $tpRes.new.Security) -and ($tpRes.old.Jsonl -eq $tpRes.new.Jsonl)) "old=[$($tpRes.old.Handoff)] new=[$($tpRes.new.Handoff)]"
+    }
+    $tpDoneCodes = @{}
+    foreach ($tpWho in @("old", "new")) {
+        $tpScript = if ($tpWho -eq "old") { $tpOldScript } else { $HandoffScript }
+        $tpFx = New-TpFixture -Handoff (New-TpHandoff -State "REVIEW_DONE" -WaitingFor "User" -Task "tp standard task" -ChangedFiles "- src/app.js") -Files @("src/app.js")
+        $rk = Invoke-TpHandoff -WorkDir $tpFx -Arguments @("commit-check") -Script $tpScript
+        $rl = Invoke-TpHandoff -WorkDir $tpFx -Arguments @("release-check", "-Version", "v9.9.9") -Script $tpScript
+        $rs = Invoke-TpHandoff -WorkDir $tpFx -Arguments @("status") -Script $tpScript
+        $tpCommitLine = ($rs.Out -split "`r?`n" | Where-Object { $_ -match '^Commit:' }) -join "|"
+        $tpReasons = (($rl.Out -split "`r?`n" | Where-Object { $_ -match '^Reason:' }) -join "|")
+        $tpDoneCodes[$tpWho] = "$($rk.Code)/$($rl.Code)/$($rs.Code) $tpCommitLine $tpReasons"
+    }
+    Check "a standard REVIEW_DONE set by hand: v3.20.0's commit-check, release-check and status results" ($tpDoneCodes.old -ceq $tpDoneCodes.new) "old=[$($tpDoneCodes.old)] new=[$($tpDoneCodes.new)]"
+} else {
+    Write-Host "  SKIP  standard tasks compared with v3.20.0: commit bb53e11 is not in this clone's history"
+}
+
+# --- Registered as local files, ignored, and documented ---
+Check "the security pass's captures are local coordination files in both shells" (($tpSrc -match '\$SecurityReviewJsonlName = "REVIEW_SECURITY\.jsonl"') -and ($tpSrc -match '\$LocalHandoffFiles = \$LocalHandoffFiles \+ @\(\$SecurityReviewJsonlName, \$SecurityReviewLastName\)') -and ((Get-Content -Raw -LiteralPath (Join-Path $RepoRoot "scripts/handoff.sh")) -match 'LOCAL_IGNORED="[^"]*REVIEW_SECURITY\.jsonl REVIEW_SECURITY_LAST\.md'))
+Check "the gitignore snippet and the repository ignore the security pass's captures" (((Get-Content -Raw -LiteralPath (Join-Path $RepoRoot "templates/gitignore-snippet.txt")) -match '(?m)^/REVIEW_SECURITY\.jsonl\r?$') -and ((Get-Content -Raw -LiteralPath (Join-Path $RepoRoot "templates/gitignore-snippet.txt")) -match '(?m)^/REVIEW_SECURITY_LAST\.md\r?$') -and ((Get-Content -Raw -LiteralPath (Join-Path $RepoRoot ".gitignore")) -match '(?m)^/REVIEW_SECURITY_LAST\.md\r?$'))
+Check "the usage text and COMMANDS.md name preset" (((Invoke-TpHandoff -WorkDir $tpStd -Arguments @("no-such-command")).Out -match "(?m)^  preset \[-Set <standard\|critical>\] \[-Yes\]  ") -and ([System.IO.File]::ReadAllText((Join-Path $RepoRoot "templates/COMMANDS.md")) -match [regex]::Escape("- ``preset [-Set <standard|critical>] [-Yes]``")))
+
 # The Bash suite is run for real when a Bash interpreter exists, and reported as SKIPPED
 # - never as passing - when one does not. A suite that silently counts as green when it
 # never ran is worse than no suite at all.
@@ -6656,7 +7120,7 @@ $suBootTarget = Join-Path $FixtureRoot "su-bootstrap-flags"
 $suBootOut = & $PwshExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot "bootstrap.ps1") -Project $suBootTarget -PackageRoot $RepoRoot -Players "Codex" 2>&1 | Out-String
 Check "bootstrap.ps1 forwards -Players to the installer" (($LASTEXITCODE -eq 0) -and ((Get-Content -Raw -LiteralPath (Join-Path $suBootTarget ".ai/roles/ROLE_ASSIGNMENT.md")) -match '(?m)^Setup: complete\r?$')) $suBootOut
 $suBootSrc = Get-Content -Raw -Path (Join-Path $RepoRoot "bootstrap.ps1")
-Check "bootstrap.ps1 defaults to v3.20.0 and forwards -Master and -NoSetupWindow" (($suBootSrc -match '\[string\]\$Version = "v3\.20\.0"') -and ($suBootSrc -match '"-Master", \$Master') -and ($suBootSrc -match '"-NoSetupWindow"'))
+Check "bootstrap.ps1 defaults to v3.20.1 and forwards -Master and -NoSetupWindow" (($suBootSrc -match '\[string\]\$Version = "v3\.20\.1"') -and ($suBootSrc -match '"-Master", \$Master') -and ($suBootSrc -match '"-NoSetupWindow"'))
 $suWrapTarget = Join-Path $FixtureRoot "su-wrapper-flags"
 $suWrapOut = & $PwshExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot "scripts/install.ps1") -TargetPath $suWrapTarget -NoRolesWindow -Players "Claude Code,Codex" -Master "Claude Code" 2>&1 | Out-String
 Check "scripts/install.ps1 forwards -Players and -Master" (($LASTEXITCODE -eq 0) -and ((Get-SuRow (Get-Content -Raw -LiteralPath (Join-Path $suWrapTarget ".ai/roles/ROLE_ASSIGNMENT.md")) "Master") -eq "Claude Code")) $suWrapOut

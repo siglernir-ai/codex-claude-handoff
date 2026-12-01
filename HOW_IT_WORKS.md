@@ -75,6 +75,8 @@ Use `work` whenever you do not know the next step.
 
 Use `verify` to run the project's checks and record the result (since v3.20.0).
 
+Use `preset` to see the task's depth level, and `preset -Set critical` to raise it (since v3.20.1).
+
 ## Automation Boundary
 
 `cycle` can run one automated Claude Code Implementer turn for either implementation
@@ -109,6 +111,21 @@ This project is designed for supervised human-in-the-loop use, not full unattend
   approval. In v3.1.6, that Reviewer also verifies relevant safe local checks and blocks when
   preservation or backward-compatibility requirements are not adequately demonstrated.
 - Safe recovery routes only to the independent Reviewer; it is never implementation approval.
+- A risky task gets two reviews (since v3.20.1). Each task has a depth level, the Status line
+  `- Task Preset: standard` or `- Task Preset: critical`; no line is `standard`. A task whose
+  changed files touch secrets (`.env`, `.mcp.json`, `.codex/config.toml`, `*.pem`, `*.key`,
+  `*.p12`, `*.pfx`, `credentials.json`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`), a
+  database (`*.sql`, `migrations/`, `migration/`, `migrate/`, `alembic/`,
+  `prisma/schema.prisma`, `Authorized Operations: database`), auth (`auth/`,
+  `authentication/`, `authorization/`, `auth.*`) or payments (`payment`, `billing`, `stripe`)
+  is `critical` whatever the line says, and cannot be lowered. A staged rename counts by its
+  old path too. A `critical` task needs two
+  review passes through `review-run` and `review-apply`, the code review and then a security
+  review, each with a harness record bound to the file hashes; commit and release need both
+  for the same bytes, and a `REVIEW_DONE` set by hand does not count. The Master proposes
+  the level (`TASK_PRESET:`), only ever upward; the user sets it with `preset -Set` or the
+  roles window. A broken line (two lines, an unknown value) makes review, commit and
+  release refuse.
 - Checks are run by the harness, not claimed by an agent (since v3.20.0). `handoff.ps1 verify`
   runs the project's `typecheck`, `test` and `build` scripts from `package.json` (or this
   repository's protocol suite), decides by exit code (the suite also needs a `Results` line

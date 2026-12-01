@@ -178,6 +178,154 @@ _parse_status() {
     esac
 }
 
+# v3.20.1: the task's depth level, read as handoff.ps1 reads it. One optional Status line,
+# "- Task Preset: standard" or "- Task Preset: critical"; no line is standard; two lines or an
+# unknown value is invalid. A task that touches a sensitive area is critical whatever the line
+# says. _sensitive_path_area is handoff.ps1's Get-SensitivePathArea, the same table, decided
+# by path alone; the PowerShell suite holds the two to one list of paths.
+_sensitive_path_area() {
+    local p n parent rest
+    p="$(printf '%s' "$1" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')"
+    p="${p#"${p%%[![:space:]]*}"}"
+    p="${p%"${p##*[![:space:]]}"}"
+    while [ "${p#./}" != "$p" ]; do p="${p#./}"; done
+    while [ "${p%/}" != "$p" ]; do p="${p%/}"; done
+    [ -n "$p" ] || return 0
+    n="${p##*/}"
+    parent=""
+    case "$p" in */*) rest="${p%/*}"; parent="${rest##*/}" ;; esac
+    case "$n" in
+        .env|.env.*|*.env)
+            case "$n" in *example*|*sample*|*template*) ;; *) echo "secrets"; return 0 ;; esac ;;
+    esac
+    [ "$n" = ".mcp.json" ] && { echo "secrets"; return 0; }
+    [ "$parent" = ".codex" ] && [ "$n" = "config.toml" ] && { echo "secrets"; return 0; }
+    case "$n" in *.pem|*.key|*.p12|*.pfx) echo "secrets"; return 0 ;; esac
+    case "$n" in credentials.json|id_rsa|id_dsa|id_ecdsa|id_ed25519) echo "secrets"; return 0 ;; esac
+    case "$n" in *.sql) echo "database"; return 0 ;; esac
+    case "/$p/" in */migrations/*|*/migration/*|*/migrate/*|*/alembic/*) echo "database"; return 0 ;; esac
+    [ "$parent" = "prisma" ] && [ "$n" = "schema.prisma" ] && { echo "database"; return 0; }
+    case "/$p/" in */auth/*|*/authentication/*|*/authorization/*) echo "auth"; return 0 ;; esac
+    case "$n" in auth.*) echo "auth"; return 0 ;; esac
+    case "$p" in *payment*|*billing*|*stripe*) echo "payments"; return 0 ;; esac
+    return 0
+}
+
+PRESET_LOCAL_IGNORED="AI_HANDOFF.md NEXT_TURN.md USER_REQUEST.md HANDOFF_LOOP.log AI_SEQUENCE.md HANDOFF_RUN.json REVIEW.jsonl REVIEW_LAST.md REVIEW_SECURITY.jsonl REVIEW_SECURITY_LAST.md MASTER.jsonl MASTER_LAST.md IMPLEMENTER.jsonl IMPLEMENTER_LAST.md IMPLEMENTER_COMMAND.md CODEX_REVIEW.jsonl CODEX_REVIEW_LAST.md CODEX_MASTER.jsonl CODEX_MASTER_LAST.md CLAUDE_IMPLEMENTER.jsonl CLAUDE_IMPLEMENTER_LAST.md CLAUDE_IMPLEMENTER_COMMAND.md VERIFY_LAST.json .ai/roles/ROLE_ASSIGNMENT.md"
+
+# The task's changed files, one per line: the declared Changed Files (parsed as commit-check
+# parses them) and what git status shows, local coordination files excluded. Both, so neither
+# list can hide a sensitive path.
+_preset_paths() {
+    local line entry in_cf=false gtmp gl xy fp gsrc
+    local status_suffix_re='^(.*[^[:space:]])[[:space:]]+\((new|new file|added|modified|updated|changed|deleted|removed|renamed)\)$'
+    while IFS= read -r line; do
+        [ "$line" = "## Changed Files" ] && { in_cf=true; continue; }
+        $in_cf || continue
+        case "$line" in "## "*) break ;; esac
+        case "$line" in
+            "- "*)
+                entry="${line#- }"
+                if [[ "$entry" == \`*\`* ]]; then
+                    entry="${entry#\`}"
+                    entry="${entry%%\`*}"
+                else
+                    entry="${entry//\`/}"
+                    entry="${entry%% - *}"
+                fi
+                entry="${entry#"${entry%%[! ]*}"}"
+                entry="${entry%"${entry##*[! ]}"}"
+                shopt -s nocasematch
+                if [[ "$entry" =~ $status_suffix_re ]]; then entry="${BASH_REMATCH[1]}"; fi
+                shopt -u nocasematch
+                if [ -n "$entry" ] && [ "$entry" != "None yet" ]; then
+                    case " $PRESET_LOCAL_IGNORED " in *" $entry "*) ;; *) printf '%s\n' "$entry" ;; esac
+                fi
+                ;;
+        esac
+    done < <(tr -d '\r' < "$HANDOFF_FILE")
+    gtmp=$(mktemp 2>/dev/null) || return 0
+    if git status --porcelain=v1 -z --untracked-files=all >"$gtmp" 2>/dev/null; then
+        while IFS= read -r -d '' gl; do
+            [ ${#gl} -lt 4 ] && continue
+            xy="${gl:0:2}"
+            fp="${gl:3}"
+            # A rename or copy out of a sensitive area counts by its old path too.
+            case "$xy" in
+                R?|C?|?R|?C)
+                    if IFS= read -r -d '' gsrc && [ -n "$gsrc" ]; then
+                        case " $PRESET_LOCAL_IGNORED " in *" $gsrc "*) ;; *) printf '%s\n' "$gsrc" ;; esac
+                    fi
+                    ;;
+            esac
+            [ -z "$fp" ] && continue
+            case " $PRESET_LOCAL_IGNORED " in *" $fp "*) ;; *) printf '%s\n' "$fp" ;; esac
+        done < "$gtmp"
+    fi
+    rm -f "$gtmp"
+}
+
+# Sets PRESET_OK (true/false), PRESET_ERROR, PRESET_EFFECTIVE and PRESET_DISPLAY.
+_task_preset_state() {
+    local status line low count=0 value="" raw="" reasons=() toks=() p tok ops first
+    status="$(_section_content "Status")"
+    while IFS= read -r line; do
+        low="$(printf '%s' "$line" | tr '[:upper:]' '[:lower:]')"
+        case "$low" in
+            "- task preset:"*)
+                count=$((count + 1))
+                raw="${line:14}"
+                raw="${raw#"${raw%%[![:space:]]*}"}"
+                raw="${raw%"${raw##*[![:space:]]}"}"
+                value="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
+                ;;
+        esac
+    done <<< "$status"
+    PRESET_OK=true PRESET_ERROR="" PRESET_DECLARED="standard"
+    if [ "$count" -gt 1 ]; then
+        PRESET_OK=false
+        PRESET_ERROR="AI_HANDOFF.md Status declares 'Task Preset:' $count times. Keep exactly one line, '- Task Preset: standard' or '- Task Preset: critical'. Fix it with: pwsh scripts/handoff.ps1 preset -Set <standard|critical>"
+    elif [ "$count" -eq 1 ]; then
+        case "$value" in
+            standard|critical) PRESET_DECLARED="$value" ;;
+            *) PRESET_OK=false
+               PRESET_ERROR="AI_HANDOFF.md Status declares 'Task Preset: $raw'. The value must be standard or critical. Fix it with: pwsh scripts/handoff.ps1 preset -Set <standard|critical>" ;;
+        esac
+    fi
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        if [ -n "$(_sensitive_path_area "$p")" ]; then reasons+=("$p"); fi
+    done < <(_preset_paths | LC_ALL=C sort -u)
+    while IFS= read -r line; do
+        low="$(printf '%s' "$line" | tr '[:upper:]' '[:lower:]')"
+        case "$low" in
+            "- authorized operations:"*)
+                ops="${low:24}"
+                IFS=',' read -r -a toks <<< "$ops"
+                for tok in "${toks[@]}"; do
+                    tok="${tok#"${tok%%[![:space:]]*}"}"
+                    tok="${tok%"${tok##*[![:space:]]}"}"
+                    if [ "$tok" = "database" ]; then
+                        case " ${reasons[*]-} " in *" Authorized Operations: database "*) ;; *) reasons+=("Authorized Operations: database") ;; esac
+                    fi
+                done
+                ;;
+        esac
+    done <<< "$status"
+    PRESET_EFFECTIVE="$PRESET_DECLARED"
+    PRESET_DISPLAY="$PRESET_DECLARED"
+    if [ ${#reasons[@]} -gt 0 ]; then
+        PRESET_EFFECTIVE="critical"
+        first="${reasons[0]}"
+        if [ ${#reasons[@]} -gt 1 ]; then
+            PRESET_DISPLAY="critical (required: $first, +$(( ${#reasons[@]} - 1 )) more)"
+        else
+            PRESET_DISPLAY="critical (required: $first)"
+        fi
+    fi
+    $PRESET_OK || PRESET_DISPLAY="INVALID - $PRESET_ERROR"
+}
+
 _get_role_binding() {
     MASTER_TOOL="Codex" REVIEWER_TOOL="Codex" IMPLEMENTER_TOOL="Claude Code"
     local rf="$(pwd)/.ai/roles/ROLE_ASSIGNMENT.md"
@@ -475,6 +623,12 @@ cmd_status() {
         echo "Review:       $(_single_vendor_line "$REVIEWER_TOOL")"
     fi
     [ "$SETUP_STATE" = "pending" ] || echo "Adapters:     run 'bash scripts/handoff.sh adapters' for callable/manual automation status"
+    # v3.20.1: the task's level, as handoff.ps1 status shows it.
+    _task_preset_state
+    echo "Task Preset:  $PRESET_DISPLAY"
+    if $PRESET_OK && [ "$PRESET_EFFECTIVE" = "critical" ]; then
+        echo "              A critical task needs two reviews through pwsh scripts/handoff.ps1 review-run: code, then security."
+    fi
     echo "Commit:       $(_commit_status_text)"
     [ -f "$(pwd)/.agents/skills/codex-claude-handoff/SKILL.md" ] && \
         echo "Protocol:     installed (canonical: .ai/skills/codex-claude-handoff/; roles: .ai/roles/ROLE_ASSIGNMENT.md)"
@@ -832,6 +986,24 @@ cmd_commit_check() {
     # "git add -A" to clear a protocol stop is exactly how a live token reaches
     # history. Name-based only: Bash does not read file contents here.
     _warn_credential_paths
+    if [ "$STATE" = "REVIEW_DONE" ] && [ "$WAITING_FOR" = "User" ]; then
+        # v3.20.1: a broken level line is refused, and a critical task's two review passes are
+        # verified by the PowerShell commit check, which reads both harness records.
+        _task_preset_state
+        if ! $PRESET_OK; then
+            echo "Commit: BLOCKED - $PRESET_ERROR"
+            echo "Stop category: Protocol Repair - a correction, not a product decision."
+            echo ""
+            exit 1
+        fi
+        if [ "$PRESET_EFFECTIVE" = "critical" ]; then
+            echo "Task Preset: $PRESET_DISPLAY"
+            echo "Commit: BLOCKED in handoff.sh - a critical task needs two review passes from the harness (the code review, then the security review), and they are verified only by pwsh scripts/handoff.ps1 commit-check, which reads both harness records."
+            echo "Stop category: Environment/Preflight (tool unavailable) - not a user decision."
+            echo ""
+            exit 1
+        fi
+    fi
     if [ "$STATE" = "REVIEW_DONE" ] && [ "$WAITING_FOR" = "User" ] && _single_vendor_review "$REVIEWER_TOOL" "$IMPLEMENTER_TOOL"; then
         # v3.17.0: a single-vendor verdict counts only when the harness produced it, and that
         # is verified by the PowerShell commit check, which reads the harness evidence.
@@ -872,7 +1044,7 @@ cmd_commit_check() {
             echo ""
             exit 1
         fi
-        local LOCAL_IGNORED="AI_HANDOFF.md NEXT_TURN.md USER_REQUEST.md HANDOFF_LOOP.log AI_SEQUENCE.md HANDOFF_RUN.json REVIEW.jsonl REVIEW_LAST.md MASTER.jsonl MASTER_LAST.md IMPLEMENTER.jsonl IMPLEMENTER_LAST.md IMPLEMENTER_COMMAND.md CODEX_REVIEW.jsonl CODEX_REVIEW_LAST.md CODEX_MASTER.jsonl CODEX_MASTER_LAST.md CLAUDE_IMPLEMENTER.jsonl CLAUDE_IMPLEMENTER_LAST.md CLAUDE_IMPLEMENTER_COMMAND.md VERIFY_LAST.json .ai/roles/ROLE_ASSIGNMENT.md"
+        local LOCAL_IGNORED="AI_HANDOFF.md NEXT_TURN.md USER_REQUEST.md HANDOFF_LOOP.log AI_SEQUENCE.md HANDOFF_RUN.json REVIEW.jsonl REVIEW_LAST.md REVIEW_SECURITY.jsonl REVIEW_SECURITY_LAST.md MASTER.jsonl MASTER_LAST.md IMPLEMENTER.jsonl IMPLEMENTER_LAST.md IMPLEMENTER_COMMAND.md CODEX_REVIEW.jsonl CODEX_REVIEW_LAST.md CODEX_MASTER.jsonl CODEX_MASTER_LAST.md CLAUDE_IMPLEMENTER.jsonl CLAUDE_IMPLEMENTER_LAST.md CLAUDE_IMPLEMENTER_COMMAND.md VERIFY_LAST.json .ai/roles/ROLE_ASSIGNMENT.md"
         local commit_files=() actual_files=()
         local line entry in_cf=false
         local status_suffix_re='^(.*[^[:space:]])[[:space:]]+\((new|new file|added|modified|updated|changed|deleted|removed|renamed)\)$'
@@ -1595,6 +1767,20 @@ cmd_verify_blocked() {
     exit 1
 }
 
+# preset is PowerShell-only (v3.20.1): one command owns the level rules and the Status write.
+# Bash shows the level in status and refuses a critical task's commit.
+cmd_preset_blocked() {
+    echo ""
+    echo "preset is not available in handoff.sh."
+    echo "The task's depth level is set in PowerShell only, so one command owns its rules and the AI_HANDOFF.md write."
+    echo "To show it:  bash scripts/handoff.sh status   (the Task Preset line)"
+    echo "To set it:   pwsh scripts/handoff.ps1 preset -Set <standard|critical>"
+    echo "Nothing was changed."
+    echo "Stop category: Environment/Preflight (tool unavailable) - not a user decision."
+    echo ""
+    exit 1
+}
+
 cmd_models_blocked() {
     echo ""
     echo "Model resolution is implemented by the PowerShell adapter."
@@ -1636,6 +1822,7 @@ case "$COMMAND" in
     master-run)   cmd_master_blocked "master-run" ;;
     master-apply) cmd_master_blocked "master-apply" ;;
     verify)       cmd_verify_blocked ;;
+    preset)       cmd_preset_blocked ;;
     cycle)        cmd_automation_blocked "cycle" ;;
     run-next)     cmd_automation_blocked "run-next" ;;
     loop)         cmd_automation_blocked "loop" ;;
@@ -1667,6 +1854,7 @@ case "$COMMAND" in
         echo "  master-run                Not available in handoff.sh; requires PowerShell (pwsh)."
         echo "  master-apply              Not available in handoff.sh; requires PowerShell (pwsh)."
         echo "  verify                    Not available in handoff.sh; requires PowerShell (pwsh)."
+        echo "  preset                    Not available in handoff.sh; requires PowerShell (pwsh). status shows the level."
         echo "  cycle                     Not available in handoff.sh; requires PowerShell (pwsh)."
         echo "  run-next                  Alias of cycle; not available in handoff.sh."
         echo "  loop                      Not available in handoff.sh; requires PowerShell (pwsh)."

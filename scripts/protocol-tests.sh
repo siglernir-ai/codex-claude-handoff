@@ -1046,6 +1046,100 @@ su_code=$?
 [ "$su_code" -eq 0 ] && tr -d '\r' < "$SU_SEAM/.ai/roles/ROLE_ASSIGNMENT.md" | grep -q '^Setup: complete$'
 check "bash: HANDOFF_TEST_SETUP_FAIL=restore alone is a no-op, as documented" $?
 
+# === v3.20.1: the task's depth level in Bash ===
+echo "[bash] Task Preset: status shows the level, commit-check refuses a critical task (v3.20.1)"
+TP_TIMEOUT=""
+command -v timeout >/dev/null 2>&1 && TP_TIMEOUT="timeout 60"
+tp_fixture() {
+    # tp_fixture <state> <waiting> <changed-file-line> <status-extra> <file...> -> prints the dir
+    local state="$1" waiting="$2" changed="$3" extra="$4"; shift 4
+    local dir f; dir="$(mktemp -d "$FIXTURE_ROOT/tp.XXXXXX")"
+    mkdir -p "$dir/.ai/roles"
+    printf '%s\n' "# Role Assignment" "" "## Current Binding" "" "| Role | Tool |" "|---|---|" "| Master | Codex |" "| Reviewer | Codex |" "| Implementer | Claude Code |" > "$dir/.ai/roles/ROLE_ASSIGNMENT.md"
+    {
+        printf '%s\n' "# AI Handoff" "" "## Status" "- State: $state" "- Waiting For: $waiting" "- Last Updated By: Test" "- Last Updated At: 2026-06-14" "- Current Task: tp bash task"
+        [ -n "$extra" ] && printf '%b\n' "$extra"
+        printf '%s\n' "" "## Last Update" "- Actor: Test (Implementer)" "" "## Task Actors" "- Implementer: Claude Code" "- Reviewer: Codex" "" "## Changed Files" "$changed" "" "## Next Recommended Step" "- See AI_HANDOFF.md."
+    } > "$dir/AI_HANDOFF.md"
+    git -C "$dir" init -q >/dev/null 2>&1
+    git -C "$dir" -c core.autocrlf=false add -A >/dev/null 2>&1
+    git -C "$dir" -c user.email=test@example.com -c user.name="Protocol Test" -c core.autocrlf=false commit -q -m "fixture baseline" >/dev/null 2>&1
+    for f in "$@"; do mkdir -p "$dir/$(dirname "$f")"; printf -- '-- fixture %s\n' "$f" > "$dir/$f"; done
+    echo "$dir"
+}
+tp_run() {
+    local dir="$1"; shift
+    RH_OUT="$(cd "$dir" && $TP_TIMEOUT bash "$HANDOFF_SH" "$@" 2>&1 </dev/null)"
+    RH_CODE=$?
+}
+
+fx="$(tp_fixture READY_FOR_IMPLEMENTATION Implementer "- src/app.js" "" src/app.js)"
+tp_run "$fx" status
+[ "$RH_CODE" -eq 0 ] && printf '%s\n' "$RH_OUT" | grep -qx 'Task Preset:  standard'
+check "bash: status shows a task with no line as standard" $? "$RH_OUT"
+
+fx="$(tp_fixture READY_FOR_IMPLEMENTATION Implementer "- supabase/migrations/007.sql" "" supabase/migrations/007.sql)"
+tp_run "$fx" status
+printf '%s\n' "$RH_OUT" | grep -qx 'Task Preset:  critical (required: supabase/migrations/007.sql)'
+check "bash: status says why a task that touches a sensitive path is critical" $? "$RH_OUT"
+
+fx="$(tp_fixture READY_FOR_IMPLEMENTATION Implementer "- src/app.js" "" src/app.js .env.local)"
+tp_run "$fx" status
+printf '%s\n' "$RH_OUT" | grep -qx 'Task Preset:  critical (required: .env.local)'
+check "bash: a sensitive path git status shows but Changed Files does not declare still counts" $? "$RH_OUT"
+
+fx="$(tp_fixture READY_FOR_IMPLEMENTATION Implementer "- src/app.js" "- Authorized Operations: database" src/app.js)"
+tp_run "$fx" status
+printf '%s\n' "$RH_OUT" | grep -qx 'Task Preset:  critical (required: Authorized Operations: database)'
+check "bash: 'Authorized Operations: database' makes the task critical" $? "$RH_OUT"
+
+# A staged rename OUT of a sensitive area counts by its old path: the commit deletes it there.
+for ren in "src/auth/guard.ts:src/guard.ts" "supabase/migrations/007.sql:notes/007.sql.txt"; do
+    ren_old="${ren%%:*}"; ren_new="${ren#*:}"
+    fx="$(tp_fixture REVIEW_DONE User "- $ren_new" "" "$ren_old")"
+    git -C "$fx" -c core.autocrlf=false add -- "$ren_old" >/dev/null 2>&1
+    git -C "$fx" -c user.email=test@example.com -c user.name="Protocol Test" -c core.autocrlf=false commit -q -m "sensitive baseline" >/dev/null 2>&1
+    mkdir -p "$fx/$(dirname "$ren_new")"
+    git -C "$fx" mv -- "$ren_old" "$ren_new" >/dev/null 2>&1
+    tp_run "$fx" status
+    printf '%s\n' "$RH_OUT" | grep -qx "Task Preset:  critical (required: $ren_old)"
+    check "bash: a staged rename out of $ren_old is critical, by its old path" $? "$RH_OUT"
+    tp_run "$fx" commit-check
+    [ "$RH_CODE" -eq 1 ] && printf '%s' "$RH_OUT" | grep -q "a critical task needs two review passes from the harness"
+    check "bash: commit-check refuses a rename out of $ren_old" $? "code=$RH_CODE $RH_OUT"
+done
+
+fx="$(tp_fixture REVIEW_DONE User "- db/schema.sql" "" db/schema.sql)"
+tp_run "$fx" commit-check
+[ "$RH_CODE" -eq 1 ] && printf '%s' "$RH_OUT" | grep -q "a critical task needs two review passes from the harness" && printf '%s' "$RH_OUT" | grep -q "pwsh scripts/handoff.ps1 commit-check" && ! printf '%s' "$RH_OUT" | grep -q "Commit: ALLOWED"
+check "bash: commit-check refuses a critical task and points to PowerShell" $? "code=$RH_CODE $RH_OUT"
+
+fx="$(tp_fixture REVIEW_DONE User "- src/app.js" "- Task Preset: critical" src/app.js)"
+tp_run "$fx" commit-check
+[ "$RH_CODE" -eq 1 ] && printf '%s' "$RH_OUT" | grep -q "a critical task needs two review passes"
+check "bash: commit-check refuses a declared critical task" $? "code=$RH_CODE $RH_OUT"
+
+fx="$(tp_fixture REVIEW_DONE User "- src/app.js" "- Task Preset: standard\n- Task Preset: standard" src/app.js)"
+tp_run "$fx" commit-check
+[ "$RH_CODE" -eq 1 ] && printf '%s' "$RH_OUT" | grep -q "declares 'Task Preset:' 2 times"
+check "bash: commit-check refuses two Task Preset lines" $? "code=$RH_CODE $RH_OUT"
+
+fx="$(tp_fixture REVIEW_DONE User "- src/app.js" "- Task Preset: urgent" src/app.js)"
+tp_run "$fx" commit-check
+[ "$RH_CODE" -eq 1 ] && printf '%s' "$RH_OUT" | grep -q "The value must be standard or critical"
+check "bash: commit-check refuses an unknown Task Preset value" $? "code=$RH_CODE $RH_OUT"
+
+fx="$(tp_fixture REVIEW_DONE User "- src/app.js" "- Task Preset: standard" src/app.js)"
+tp_run "$fx" commit-check
+[ "$RH_CODE" -eq 0 ] && printf '%s' "$RH_OUT" | grep -q "Commit: ALLOWED"
+check "bash: a standard task's commit-check is allowed as before" $? "code=$RH_CODE $RH_OUT"
+
+before="$(hash_file "$fx/AI_HANDOFF.md")"
+tp_run "$fx" preset -Set critical
+after="$(hash_file "$fx/AI_HANDOFF.md")"
+[ "$RH_CODE" -ne 0 ] && printf '%s' "$RH_OUT" | grep -q "preset is not available in handoff.sh" && printf '%s' "$RH_OUT" | grep -q "pwsh scripts/handoff.ps1 preset -Set" && [ -n "$before" ] && [ "$before" = "$after" ]
+check "bash: preset is refused honestly, points to PowerShell, and changes nothing" $? "code=$RH_CODE $RH_OUT"
+
 echo ""
 echo "Results: $PASS passed, $FAIL failed."
 if [ "$FAIL" -gt 0 ]; then

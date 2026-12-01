@@ -1,3 +1,93 @@
+## 3.20.1 - Two Reviews Where It Counts
+
+- **Upgrade note: a task that touches a sensitive area now needs two reviews through the
+  script.** A task whose changed files include a `.env` file, `.mcp.json`,
+  `.codex/config.toml`, a `.pem`, `.key`, `.p12` or `.pfx` file, `credentials.json`, an SSH
+  private key (`id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`), a `.sql` file, a `migrations`,
+  `migration`, `migrate` or `alembic` folder, `prisma/schema.prisma`, an `auth`,
+  `authentication` or `authorization` folder, a file named `auth.*`, or a
+  name containing `payment`, `billing` or `stripe`, or whose Status carries
+  `Authorized Operations: database`, is `critical` from this version on. Its commit and
+  release need two review passes from `review-run` and `review-apply`, and a `REVIEW_DONE`
+  set by hand in a chat window no longer counts. In a project with database migrations this
+  applies to every migration task. Every other task behaves as in v3.20.0.
+- **A task has a depth level.** One optional line in the Status section of `AI_HANDOFF.md`:
+  `- Task Preset: standard` or `- Task Preset: critical`. No line means `standard`. Two
+  lines, or any other value, make `review-check`, `review-run`, `review-apply`,
+  `commit-check`, `commit-approved`, `release-check` and `release` refuse, and the reason
+  names the fix, `handoff.ps1 preset -Set <standard|critical>`.
+- **The level only goes up.** The effective level is `critical` when the line says so or
+  when the task touches a sensitive area, and `work`, `status` and the commit plan say why:
+  `Task Preset: critical (required: supabase/migrations/007.sql)`. While the reason exists,
+  nothing lowers it: not the Master, not `preset`, not the window. The areas are decided by
+  path alone, with one table in each shell (`Get-SensitivePathArea`, `_sensitive_path_area`),
+  and the suite runs both on one list of paths. The paths are the declared Changed Files and
+  what `git status` shows, both, so neither list can hide a sensitive file. A staged rename
+  or copy counts by its old path too, so moving a file out of `auth/` or `migrations/` is
+  still critical.
+- **What `critical` requires.** Two passes, both through `review-run` and `review-apply`.
+  Pass 1 is the usual code review, and its prompt now names the level and the pass. When it
+  is approved, the task stays `READY_FOR_REVIEW / Waiting For: Reviewer`. The next
+  `review-run` works out from the evidence alone that pass 2 is due: no new state and no new
+  field. Pass 2 is a security review with its own prompt (secrets, access control,
+  injection, data-losing or exposing database changes and row-level security, payments,
+  input validation, data in logs and errors), captured to `REVIEW_SECURITY_LAST.md` and
+  `REVIEW_SECURITY.jsonl` (local, gitignored); it runs no checks again and binds the same
+  bytes by SHA-256. Each pass writes a harness record bound to the hash of the files, as
+  the single-vendor (`fresh-context`) evidence does, under either review rule. A rejection
+  in either pass returns the task to the Implementer; then both passes run again, also when
+  the bytes did not change. `commit-check`, `commit-approved`, `release-check` and
+  `release` need both records, valid, for the same bytes on disk. `loop -IncludeReviewer`
+  runs both passes when it has two turns, and stops between them when it has one.
+- **Who sets the level.** The Master proposes it: `master-run` asks for an eighth line,
+  `TASK_PRESET: standard` or `TASK_PRESET: critical` (before `REASON:`). The line is
+  optional, so a seven-line capture from an earlier version still applies; any other value
+  is refused. `master-apply` writes `critical` and never lowers a level. The user runs
+  `handoff.ps1 preset` to see the level, the reason and the next pass, and
+  `preset -Set <value> [-Yes]` to change it. `preset` refuses an unknown value, a change
+  while a turn runs, and `standard` while a sensitive area forces `critical`; it repairs two
+  lines into one. A new task (`start`, `task-next`, `sequence-advance`) begins at
+  `standard`.
+- **One builder for the Status section.** Six commands rewrote the Status section, each
+  from its own list, and each dropped every line it did not know: `task-next`, `start`,
+  `sequence-advance`, `review-apply`, `master-apply` and the interrupted-correction
+  recovery. One function, `New-HandoffStatusBody`, now builds it for all of them and for
+  `preset`. It carries every `- Task Preset:` and `- Authorized Operations:` line verbatim,
+  so a broken declaration still refuses after a rewrite; a new task drops both.
+- **Fixed: `review-apply` dropped `- Authorized Operations:`.** The authorization now
+  survives every Status rewrite for the life of the task, and is cleared when a new task
+  starts (`start`, `task-next`).
+- **The roles window has a Depth row.** It shows the level and a `change` button that runs
+  `preset -Set`; the window holds no rule. It reads the level from `handoff.ps1 preset` in
+  a process of its own every 15 seconds while no turn runs (with `GIT_OPTIONAL_LOCKS=0`, so
+  its `git status` never holds the index lock), so the window never waits on it. When the level
+  is forced it shows `critical (required)` and the button is disabled; it is disabled while
+  a turn runs too.
+- **Bash.** `status` shows the level. `commit-check` refuses a critical task, and a broken
+  line, and points to PowerShell. `preset` is refused with the PowerShell command to use.
+- **Docs.** `MASTER.md` has a `Task Preset` section, read when needed, and one line in the
+  Context Budget points to it. To stay inside the Context Budget test, two sentences of
+  history were removed from that section (the 40,000-token measurement and the v3.10.1
+  example of a window that kept checking); no rule changed. `IMPLEMENTER.md` and the
+  `CLAUDE.md` template say to keep the two Status lines. README, HOW_IT_WORKS, QUICKSTART
+  and COMMANDS.md describe the level.
+- **Tests.** 77 more PowerShell checks and 14 more Bash checks than v3.20.0; 1410
+  PowerShell + 121 Bash protocol tests, 0 failures (one expected SKIP, the literal-quote
+  path).
+- **Not verified:** against a live Codex or a live Claude Code Reviewer; the tests use a
+  stand-in Codex CLI that writes its verdict where `--output-last-message` says. The security
+  prompt's wording against a real model. The roles window's Depth row on a desktop: its
+  script is generated, parsed and checked line by line, and it was never shown. A Claude
+  Code Reviewer running the security pass (its read-only boundary covers the code pass's
+  captures, by the same exclusion list, untested end to end).
+- **Known limits.** The level is a line an agent can delete when it rewrites Status by
+  hand; the sensitive-path rule still applies then, but a level declared by the user or the
+  Master is lost, and `IMPLEMENTER.md` only asks the agent to keep it. The path rule is
+  coarse by design: an `auth` folder of documentation is critical, and a secret in a file
+  named otherwise is not. The harness records are local files with no secret behind them, as
+  in v3.17.0: they stop a manual review from passing as a harness review, not a forgery.
+  A plan review of a critical task is one pass, as before; the two passes apply to code.
+
 ## 3.20.0 - Proof by Exit Code
 
 - **The checks ran, and then the result was gone.** `review-run` ran the project's checks

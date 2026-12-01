@@ -44,6 +44,7 @@ Turns the tool runs for you:
 Review and Master captures:
 
 - `verify [-TimeoutSeconds N]` - run the project's checks and record the result in VERIFY_LAST.json; it reports, it does not block.
+- `preset [-Set <standard|critical>] [-Yes]` - show or set the task's depth level; a critical task needs two reviews, code then security.
 - `review-check` - dry-run the Reviewer capture plan.
 - `review-run [-TimeoutSeconds N] [-CodexModel M] [-CodexEffort E] [-AllowModelEscalation] [-Yes]` - run a read-only review and capture its verdict.
 - `review-apply [-Yes]` - apply the captured verdict to AI_HANDOFF.md.

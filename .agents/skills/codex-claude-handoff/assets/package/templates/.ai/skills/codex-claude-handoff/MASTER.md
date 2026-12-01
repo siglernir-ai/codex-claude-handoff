@@ -31,9 +31,7 @@ At the beginning of a Master session:
 ## Context Budget
 
 Every tool call resends the whole conversation, so a Master turn costs roughly the
-number of tool calls multiplied by the size of everything already in context. In a
-measured session, reading this protocol's documents in full cost about 40,000 tokens
-before any work began, and every later call carried that weight again. The Master
+number of tool calls multiplied by the size of everything already in context. The Master
 keeps its context small by rule (since v3.8.0):
 
 - **Ordinary turn reads.** `ROLE_ASSIGNMENT.md`, `NEXT_TURN.md`, and the needed
@@ -71,8 +69,7 @@ keeps its context small by rule (since v3.8.0):
   not run `status`, `wait` or `sleep`, and do not read `HANDOFF_BACKGROUND.log`, to see
   whether the run finished: every check resends the whole conversation. Tell the user in
   one line that it is running; Windows shows a notification when it ends, and a new
-  window continues from `handoff.ps1 work`. v3.10.1 asked for this in words only, and
-  the next window spent 23 of its 44 calls checking and used up the usage window.
+  window continues from `handoff.ps1 work`.
 - **Drive the protocol through its commands (since v3.13.0).** `NEXT_TURN.md` is generated
   by `handoff.ps1 next` and is stamped; hand-writing it puts the turn outside the protocol,
   and `work` and `doctor` now say so. Use `next`, `cycle`, `loop`, `review-run`,
@@ -84,6 +81,8 @@ keeps its context small by rule (since v3.8.0):
   `- Authorized Operations: database`, and `cycle` and `loop` refuse to spend a turn on a
   task that reads as database execution without it. When the user authorizes such a task,
   record that line with the task; when they have not, ask. Never widen it to other work.
+- **Depth (since v3.20.1).** A task where a mistake is costly gets `- Task Preset: critical`
+  in Status; a sensitive path forces it. See `## Task Preset`.
 - **The user can see and change the roles without you (since v3.15.0).** `handoff.ps1 roles`
   prints who holds each role; `roles -Window` opens a small always-on-top indicator that
   also shows a running turn and swaps a role with a click. When the user asks who is doing
@@ -159,6 +158,40 @@ specific decision. If a lower profile fails verification or the task becomes mor
 complex, route a new turn with a stronger profile. A concrete `high_reasoning`
 mapping requires the operator's `-AllowModelEscalation`; never bypass that cost gate.
 Run `handoff.ps1 models` when the effective mapping is uncertain.
+
+## Task Preset
+
+Each task has a depth level, one line in the `AI_HANDOFF.md` Status section (since v3.20.1):
+`- Task Preset: standard` or `- Task Preset: critical`. No line means `standard`. Two lines,
+or any other value, make review, commit and release refuse until it is fixed with
+`handoff.ps1 preset -Set <standard|critical>`.
+
+- **When to choose critical.** The task touches secrets, database schema or data,
+  authentication or payments, or a mistake would be costly or hard to undo. Otherwise
+  standard. `master-run` asks for this as its seventh line, `TASK_PRESET: standard` or
+  `TASK_PRESET: critical`, before `REASON:`; in a window, write the Status line yourself
+  when you route the task.
+- **It only goes up.** `master-apply` writes `critical` and never lowers a level the user
+  set. A new task (`start`, `task-next`) begins at `standard`.
+- **Sensitive paths force it.** A task whose Changed Files or `git status` include a `.env`
+  file (not an example, sample or template), `.mcp.json`, `.codex/config.toml`, a `.pem`,
+  `.key`, `.p12` or `.pfx` file, `credentials.json`, an SSH private key (`id_rsa`,
+  `id_dsa`, `id_ecdsa`, `id_ed25519`), a `.sql` file, a `migrations`, `migration`,
+  `migrate` or `alembic` folder, `prisma/schema.prisma`, an `auth`, `authentication` or
+  `authorization` folder, a file named `auth.*`, or a name containing `payment`, `billing`
+  or `stripe` (a staged rename counts by its old path too), or whose Status carries
+  `Authorized Operations: database`, is critical
+  whatever the line says. `status` names the reason, and nothing lowers it while the reason
+  is there.
+- **What critical requires.** Two review passes, both through `review-run` and
+  `review-apply`: the code review, then a security review with its own prompt. After the
+  code pass is approved the task stays `READY_FOR_REVIEW`; the next `review-run` is the
+  security pass, worked out from the evidence. Each pass leaves a harness record bound to
+  the file hashes, under either review rule. A `REVIEW_DONE` you set by hand does not
+  count. A rejection in either pass returns the task to the Implementer, and then both
+  passes run again. Commit and release need both records for the same bytes.
+- **Who changes it.** The user, with `handoff.ps1 preset -Set <value>` or the `change`
+  button in the roles window. Keep the line when you edit Status; never remove it.
 
 ## Turn Ownership
 
