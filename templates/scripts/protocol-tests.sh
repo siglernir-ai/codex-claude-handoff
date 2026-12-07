@@ -1126,7 +1126,7 @@ check "bash: commit-check refuses two Task Preset lines" $? "code=$RH_CODE $RH_O
 
 fx="$(tp_fixture REVIEW_DONE User "- src/app.js" "- Task Preset: urgent" src/app.js)"
 tp_run "$fx" commit-check
-[ "$RH_CODE" -eq 1 ] && printf '%s' "$RH_OUT" | grep -q "The value must be standard or critical"
+[ "$RH_CODE" -eq 1 ] && printf '%s' "$RH_OUT" | grep -q "The value must be standard, critical or quick"
 check "bash: commit-check refuses an unknown Task Preset value" $? "code=$RH_CODE $RH_OUT"
 
 fx="$(tp_fixture REVIEW_DONE User "- src/app.js" "- Task Preset: standard" src/app.js)"
@@ -1139,6 +1139,82 @@ tp_run "$fx" preset -Set critical
 after="$(hash_file "$fx/AI_HANDOFF.md")"
 [ "$RH_CODE" -ne 0 ] && printf '%s' "$RH_OUT" | grep -q "preset is not available in handoff.sh" && printf '%s' "$RH_OUT" | grep -q "pwsh scripts/handoff.ps1 preset -Set" && [ -n "$before" ] && [ "$before" = "$after" ]
 check "bash: preset is refused honestly, points to PowerShell, and changes nothing" $? "code=$RH_CODE $RH_OUT"
+
+# --- v3.20.2: the quick level ---
+fx="$(tp_fixture IMPLEMENTED User "- src/app.js" "- Task Preset: quick" src/app.js)"
+tp_run "$fx" status
+[ "$RH_CODE" -eq 0 ] && printf '%s\n' "$RH_OUT" | grep -qx 'Task Preset:  quick - no independent review. You are the reviewer.'
+check "bash: status shows quick out loud" $? "$RH_OUT"
+tp_run "$fx" commit-check
+[ "$RH_CODE" -eq 1 ] && printf '%s' "$RH_OUT" | grep -q "a quick task has no Reviewer" && printf '%s' "$RH_OUT" | grep -q "pwsh scripts/handoff.ps1 commit-check" && ! printf '%s' "$RH_OUT" | grep -q "Commit: ALLOWED"
+check "bash: commit-check refuses a quick task and points to PowerShell" $? "code=$RH_CODE $RH_OUT"
+
+fx="$(tp_fixture REVIEW_DONE User "- src/app.js" "- Task Preset: quick" src/app.js)"
+tp_run "$fx" commit-check
+[ "$RH_CODE" -eq 1 ] && printf '%s' "$RH_OUT" | grep -q "a quick task has no Reviewer"
+check "bash: commit-check refuses a quick task at REVIEW_DONE too" $? "code=$RH_CODE $RH_OUT"
+
+fx="$(tp_fixture IMPLEMENTED User $'- a1.js\n- a2.js\n- a3.js\n- a4.js\n- a5.js\n- a6.js' "- Task Preset: quick" a1.js a2.js a3.js a4.js a5.js a6.js)"
+tp_run "$fx" status
+printf '%s\n' "$RH_OUT" | grep -qx 'Task Preset:  standard (quick declared, 6 files > 5)'
+check "bash: quick over 5 files is shown as standard, with the reason" $? "$RH_OUT"
+
+fx="$(tp_fixture IMPLEMENTED User "- db/schema.sql" "- Task Preset: quick" db/schema.sql)"
+tp_run "$fx" status
+printf '%s\n' "$RH_OUT" | grep -qx 'Task Preset:  critical (required: db/schema.sql)'
+check "bash: a sensitive path makes a quick task critical" $? "$RH_OUT"
+
+fx="$(tp_fixture IMPLEMENTED User "- src/app.js" "" src/app.js)"
+tp_run "$fx" status
+printf '%s' "$RH_OUT" | grep -q "IMPLEMENTED is committed only on a quick task" && ! printf '%s' "$RH_OUT" | grep -q "Commit:       ALLOWED"
+check "bash: status does not offer a commit from IMPLEMENTED on a standard task" $? "$RH_OUT"
+
+# Review fix F5: two paths that differ only in letter case are two paths (sort is byte-wise).
+fx="$(tp_fixture IMPLEMENTED User $'- a1.js\n- a2.js\n- a3.js\n- a4.js\n- src/A.js\n- src/a.js' "- Task Preset: quick" a1.js a2.js a3.js a4.js src/A.js)"
+tp_run "$fx" status
+printf '%s\n' "$RH_OUT" | grep -qx 'Task Preset:  standard (quick declared, 6 files > 5)'
+check "bash: two declared paths that differ only in case count as two toward the 5-file cap" $? "$RH_OUT"
+
+# Review fix R1: a package-manager config file in the change set makes the task not quick.
+fx="$(tp_fixture IMPLEMENTED User $'- src/app.js\n- .npmrc' "- Task Preset: quick" src/app.js .npmrc)"
+tp_run "$fx" status
+printf '%s\n' "$RH_OUT" | grep -qx 'Task Preset:  standard (quick declared, the task changes .npmrc)'
+check "bash: a quick task that changes .npmrc is shown and gated as standard" $? "$RH_OUT"
+
+# Review fix S1: the Quick Hold handoff.ps1 writes after an agent turn changed what the
+# Verifier runs. handoff.sh runs no agent turn; it shows the held level as handoff.ps1 does.
+fx="$(tp_fixture IMPLEMENTED User "- src/app.js" '- Task Preset: quick\n- Quick Hold: the agent turn changed verification inputs: node_modules/.bin/vitest.cmd' src/app.js)"
+tp_run "$fx" status
+printf '%s\n' "$RH_OUT" | grep -qx 'Task Preset:  standard (quick declared, the agent turn changed verification inputs: node_modules/.bin/vitest.cmd)'
+check "bash: a quick task under a Quick Hold is shown as standard with the hold's reason" $? "$RH_OUT"
+
+# Review fix T4: a held task still declared quick is refused at REVIEW_DONE too, as handoff.ps1 does.
+fx="$(tp_fixture REVIEW_DONE User "- src/app.js" '- Task Preset: quick
+- Quick Hold: the agent turn changed verification inputs: node_modules/.bin/vitest.cmd' src/app.js)"
+tp_run "$fx" commit-check
+[ "$RH_CODE" -eq 1 ] && printf '%s' "$RH_OUT" | grep -q "this task was declared quick, but the agent turn changed verification inputs" && ! printf '%s' "$RH_OUT" | grep -q "Commit: ALLOWED"
+check "bash: commit-check refuses a held task still declared quick at REVIEW_DONE" $? "code=$RH_CODE $RH_OUT"
+
+# Review fix U1/U2: the integrity hold handoff.ps1 writes refuses the commit at every level,
+# from the project file or from the copy in the git directory alone.
+fx="$(tp_fixture REVIEW_DONE User "- src/app.js" "" src/app.js)"
+printf '%s
+' '{"reason":  "the turn boundary could not be enforced: test"}' > "$fx/HANDOFF_INTEGRITY_HOLD.json"
+tp_run "$fx" commit-check
+[ "$RH_CODE" -eq 1 ] && printf '%s' "$RH_OUT" | grep -q "an integrity hold stands: the turn boundary could not be enforced: test" && ! printf '%s' "$RH_OUT" | grep -q "Commit: ALLOWED"
+check "bash: an integrity hold in the project refuses a standard commit" $? "code=$RH_CODE $RH_OUT"
+rm -f "$fx/HANDOFF_INTEGRITY_HOLD.json"
+mkdir "$fx/.git/handoff-integrity-hold"
+tp_run "$fx" commit-check
+[ "$RH_CODE" -eq 1 ] && printf '%s' "$RH_OUT" | grep -q "an integrity hold stands: an integrity hold whose record cannot be read"
+check "bash: anything at the git directory's hold path, even a folder, refuses the commit" $? "code=$RH_CODE $RH_OUT"
+
+# Review fix P1: a second Status section is refused, as handoff.ps1 refuses it.
+fx="$(tp_fixture REVIEW_DONE User "- src/app.js" "" src/app.js)"
+awk '{ print } /^- Current Task:/ && !done { print ""; print "## Status"; print "- State: REVIEW_DONE"; print "- Waiting For: User"; done = 1 }' "$fx/AI_HANDOFF.md" > "$fx/AI_HANDOFF.tmp" && mv "$fx/AI_HANDOFF.tmp" "$fx/AI_HANDOFF.md"
+tp_run "$fx" commit-check
+[ "$RH_CODE" -eq 1 ] && printf '%s' "$RH_OUT" | grep -q "has 2 '## Status' sections" && ! printf '%s' "$RH_OUT" | grep -q "Commit: ALLOWED"
+check "bash: commit-check refuses a document with two Status sections" $? "code=$RH_CODE $RH_OUT"
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed."

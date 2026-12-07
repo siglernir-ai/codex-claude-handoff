@@ -53,8 +53,7 @@ keeps its context small by rule (since v3.8.0):
   4,000 tokens. Prefer one combined command to many small calls, and do not re-read a
   file that is already in context.
 - **Model.** Route and review ordinary turns with the host's standard model at low or
-  medium effort. Switch to the strongest model only for a high-value review pass; in
-  the same measured session it consumed the usage window about five times faster.
+  medium effort. Switch to the strongest model only for a high-value review pass.
   `NEXT_TURN.md` names the model the task's profile resolves to under
   `Model For This Turn` (since v3.10.0).
 - **A fresh window per protocol turn, and always when the model changes.** Durable
@@ -162,9 +161,9 @@ Run `handoff.ps1 models` when the effective mapping is uncertain.
 ## Task Preset
 
 Each task has a depth level, one line in the `AI_HANDOFF.md` Status section (since v3.20.1):
-`- Task Preset: standard` or `- Task Preset: critical`. No line means `standard`. Two lines,
-or any other value, make review, commit and release refuse until it is fixed with
-`handoff.ps1 preset -Set <standard|critical>`.
+`- Task Preset: standard`, `- Task Preset: critical` or (since v3.20.2) `- Task Preset: quick`.
+No line means `standard`. Two lines, or any other value, make review, commit and release
+refuse until it is fixed with `handoff.ps1 preset -Set <standard|critical|quick>`.
 
 - **When to choose critical.** The task touches secrets, database schema or data,
   authentication or payments, or a mistake would be costly or hard to undo. Otherwise
@@ -192,6 +191,18 @@ or any other value, make review, commit and release refuse until it is fixed wit
   passes run again. Commit and release need both records for the same bytes.
 - **Who changes it.** The user, with `handoff.ps1 preset -Set <value>` or the `change`
   button in the roles window. Keep the line when you edit Status; never remove it.
+- **quick is the user's choice, never yours (since v3.20.2).** It means the Implementer,
+  then the Verifier, then the user, with no Reviewer: for a small change of at most 5
+  files outside every sensitive area. You may propose it (`TASK_PRESET: quick`, or a line
+  to the user in a window); `master-apply` never writes it, and you never write it either.
+  `preset -Set quick` asks the user to type `quick` and refuses `-Yes`. After an Implementer
+  turn the level, the authorization and the end state are checked: what the turn changed is
+  put back, and a turn that ends at `REVIEW_DONE` goes to `READY_FOR_REVIEW`.
+  A sensitive path makes the task critical whatever the line says; more than 5 files makes
+  it standard. On a quick task `cycle` and `loop` run the Verifier after the Implementer
+  and stop at `IMPLEMENTED / Waiting For: User`; `review-run` refuses it. `commit-approved`
+  runs the checks again and commits only on that PASS and the user's token. Do not review it yourself:
+  the user is the reviewer. Once it is committed, `task-next` opens the next task.
 
 ## Turn Ownership
 

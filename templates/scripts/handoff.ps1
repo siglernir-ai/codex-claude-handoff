@@ -64,6 +64,15 @@ if (-not $PSBoundParameters.ContainsKey('TimeoutSeconds') -and (@('cycle', 'run-
 if (-not $PSBoundParameters.ContainsKey('TimeoutSeconds') -and $Command -eq 'wait') {
     $TimeoutSeconds = 1800
 }
+# v3.20.2 (review fix): every wait is in milliseconds as an Int32. A larger -TimeoutSeconds made
+# the wait throw after the agent had started, before its process could be stopped.
+$MaxTimeoutSeconds = [int]([int]::MaxValue / 1000) - 1
+if ($TimeoutSeconds -gt $MaxTimeoutSeconds) {
+    Write-Host "handoff.ps1 $Command blocked."
+    Write-Host "Reason: -TimeoutSeconds must be at most $MaxTimeoutSeconds (got: $TimeoutSeconds)."
+    Write-Host "Stop category: Environment/Preflight - not a user decision."
+    exit 1
+}
 
 # Some Windows hosts can expose both Path and PATH in the process environment. PowerShell's
 # Start-Process fails before launching children when those case-only duplicates exist.
@@ -104,6 +113,23 @@ function Get-SectionLines {
     return $result.ToArray()
 }
 
+# v3.20.2 (review fix): the sections the gates read must each appear once. A second '## Status'
+# straight after the first is read as part of it (and its State wins), and one further down is
+# not read at all, so either way the document says two things. It is refused by review, commit
+# and release, and an agent turn that wrote one has it removed (Restore-AgentTurnBoundary).
+# Returns the reason, or "".
+$HandoffSingleSections = @("Status", "Changed Files", "Last Update", "Task Actors", "Plan")
+function Get-HandoffStructureError {
+    param([string[]]$FromLines = $Lines)
+    foreach ($heading in $HandoffSingleSections) {
+        $count = @($FromLines | Where-Object { ([string]$_).TrimEnd() -ieq "## $heading" }).Count
+        if ($count -gt 1) {
+            return "AI_HANDOFF.md has $count '## $heading' sections, and the gates read exactly one. Keep the one that is true and remove the others by hand before continuing."
+        }
+    }
+    return ""
+}
+
 function Get-SectionContent {
     param([string[]]$Lines, [string]$Heading)
     return ((Get-SectionLines -Lines $Lines -Heading $Heading) -join "`n").Trim()
@@ -141,7 +167,13 @@ function Read-HandoffState {
 # gates after a rewrite instead of being repaired by accident. -NewTask drops them: a new task
 # starts at standard and with no authorization. -TaskPreset replaces every Task Preset line
 # with one; it is how preset and master-apply set the level.
-$StatusCarriedLinePattern = '^- (Task Preset|Authorized Operations):'
+# v3.20.2 (review fix): '- Quick Hold:' is carried the same way. The harness writes it after an
+# Implementer turn that changed the files the Verifier runs (Get-VerificationInputFingerprint);
+# only the user's typed 'preset -Set quick' (-ClearQuickHold) removes it. A new task starts
+# without it, as it starts without quick.
+$StatusCarriedLinePattern = '^- (Task Preset|Authorized Operations|Quick Hold):'
+$QuickHoldPrefix = "the agent turn changed verification inputs: "
+$BoundaryHoldPrefix = "the turn boundary could not be enforced"
 
 function New-HandoffStatusBody {
     param(
@@ -153,7 +185,9 @@ function New-HandoffStatusBody {
         [string]$ProfileValue,
         [string[]]$FromLines = @(),
         [switch]$NewTask,
-        [string]$TaskPreset = ""
+        [string]$TaskPreset = "",
+        [object]$RestoreCarriedLines = $null,
+        [switch]$ClearQuickHold
     )
     $body = [System.Collections.Generic.List[string]]::new()
     $body.Add("- State: $StateValue")
@@ -163,9 +197,17 @@ function New-HandoffStatusBody {
     $body.Add("- Current Task: $Task")
     $body.Add("- Model Profile: $ProfileValue")
     $presetWritten = $false
+    # v3.20.2 (review fix): -RestoreCarriedLines puts back the Task Preset and Authorized
+    # Operations lines a task had before an agent turn, verbatim, in place of whatever the turn
+    # left (none, if it had none).
+    if (-not $NewTask -and $null -ne $RestoreCarriedLines) {
+        foreach ($restored in @($RestoreCarriedLines)) { $body.Add([string]$restored) }
+    }
     if (-not $NewTask) {
         foreach ($line in (Get-SectionLines -Lines $FromLines -Heading "Status")) {
             if ($line -notmatch $StatusCarriedLinePattern) { continue }
+            if ($null -ne $RestoreCarriedLines) { continue }
+            if ($Matches[1] -eq "Quick Hold" -and $ClearQuickHold) { continue }
             if ($Matches[1] -eq "Task Preset" -and $TaskPreset -ne "") {
                 if (-not $presetWritten) { $body.Add("- Task Preset: $TaskPreset"); $presetWritten = $true }
                 continue
@@ -177,7 +219,7 @@ function New-HandoffStatusBody {
     return ,$body.ToArray()
 }
 
-# --- v3.20.1: the task's depth level, standard or critical ---
+# --- v3.20.1: the task's depth level, standard or critical (v3.20.2: or quick) ---
 #
 # One optional Status line, '- Task Preset: standard' or '- Task Preset: critical'. No line
 # is standard, so a task written before this version is unchanged. Two lines or an unknown
@@ -190,8 +232,15 @@ function New-HandoffStatusBody {
 # suite holds the two to one list of paths). The paths are the task's changed files: the
 # declared Changed Files and what git status shows, both, so neither list can hide one. A
 # staged rename or copy counts by both its new and its old path.
-$TaskPresetValues = @("standard", "critical")
-$TaskPresetFix = ".\scripts\handoff.ps1 preset -Set <standard|critical>"
+#
+# v3.20.2: a third value, quick: the Implementer, then the Verifier, then the user approves
+# the commit, with no independent Reviewer. Only the user sets it (preset), at most five
+# changed files, and never on a sensitive task: a sensitive area forces critical, and a
+# quick declaration over the cap is shown, and gated, as standard.
+$TaskPresetValues = @("standard", "critical", "quick")
+$TaskPresetFix = ".\scripts\handoff.ps1 preset -Set <standard|critical|quick>"
+$QuickFileCap = 5
+$QuickDisplay = "quick - no independent review. You are the reviewer."
 
 function Get-TaskPresetDeclaration {
     param([string[]]$FromLines = $Lines)
@@ -202,17 +251,34 @@ function Get-TaskPresetDeclaration {
     $result = @{ Ok = $true; Declared = ($found.Count -gt 0); Value = "standard"; Error = "" }
     if ($found.Count -gt 1) {
         $result.Ok = $false
-        $result.Error = "AI_HANDOFF.md Status declares 'Task Preset:' $($found.Count) times. Keep exactly one line, '- Task Preset: standard' or '- Task Preset: critical'. Fix it with: $TaskPresetFix"
+        $result.Error = "AI_HANDOFF.md Status declares 'Task Preset:' $($found.Count) times. Keep exactly one line, '- Task Preset: standard', '- Task Preset: critical' or '- Task Preset: quick'. Fix it with: $TaskPresetFix"
     } elseif ($found.Count -eq 1) {
         $value = $found[0].ToLowerInvariant()
         if ($TaskPresetValues -notcontains $value) {
             $result.Ok = $false
-            $result.Error = "AI_HANDOFF.md Status declares 'Task Preset: $($found[0])'. The value must be standard or critical. Fix it with: $TaskPresetFix"
+            $result.Error = "AI_HANDOFF.md Status declares 'Task Preset: $($found[0])'. The value must be standard, critical or quick. Fix it with: $TaskPresetFix"
         } else {
             $result.Value = $value
         }
     }
     return $result
+}
+
+# v3.20.2 (review fix): one ordinal, case-sensitive set of paths. Sort-Object -Unique folds
+# letter case, so src/A.js and src/a.js became one path and one file's bytes were never bound.
+function Get-UniqueOrdinalPaths {
+    param([object[]]$Paths = @())
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $list = [System.Collections.Generic.List[string]]::new()
+    foreach ($p in @($Paths)) {
+        $text = [string]$p
+        if ([string]::IsNullOrEmpty($text)) { continue }
+        if ($seen.Add($text)) { $list.Add($text) }
+    }
+    $sorted = $list.ToArray()
+    [System.Array]::Sort($sorted, [System.StringComparer]::Ordinal)
+    # The elements, one by one; callers wrap the result in @().
+    return $sorted
 }
 
 # The sensitive-path table. Returns the area (secrets, database, auth, payments) or "".
@@ -249,12 +315,235 @@ function Get-SensitivePathArea {
     return ""
 }
 
+# --- v3.20.2 (review fix): the integrity hold ---
+#
+# Two holds, for two different things. A Quick Hold (a Status line) says the files the
+# Verifier runs may have changed: it holds a quick task only. An integrity hold says the
+# harness could not finish the boundary of an agent turn (a protocol file it could not put
+# back, .git pointing somewhere else after the turn, a Status it could not repair): then a
+# capture, a record or a Status the turn forged may still be on disk, so review-apply,
+# master-apply, commit-check, commit-approved, release-check and release refuse under every
+# level until the user runs the typed 'integrity-clear'. A level change never clears it.
+#
+# The hold is written to HANDOFF_INTEGRITY_HOLD.json in the project (the place every later
+# command reads, whatever .git points to) and to handoff-integrity-hold in the git directory
+# as it was before the turn and as it is now. Anything at either path counts as a hold, a
+# folder or a file that cannot be read included, so a turn cannot make the write fail without
+# leaving a hold behind. The record holds only the reason and the time: the user checks and
+# restores the files (git status, git diff), and integrity-clear only checks that the files
+# can be written and the Status is sound before it removes every copy.
+$IntegrityHoldName = "HANDOFF_INTEGRITY_HOLD.json"
+$IntegrityGitHoldName = "handoff-integrity-hold"
+
+# The git directory, resolved now (never cached: a turn can point .git somewhere else).
+function Get-HandoffGitDir {
+    $found = ""
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = "git"
+        $psi.Arguments = "rev-parse --absolute-git-dir"
+        $psi.WorkingDirectory = (Get-Location).Path
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $out = $proc.StandardOutput.ReadToEnd()
+        $null = $proc.StandardError.ReadToEnd()
+        $proc.WaitForExit()
+        if ($proc.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($out)) { $found = [System.IO.Path]::GetFullPath($out.Trim()) }
+    } catch { $found = "" }
+    return $found
+}
+
+# What .git is in the project folder (a folder, a gitfile and its bytes, or nothing) and the
+# git directory it resolves to.
+function Get-GitIdentity {
+    $dotGit = Join-Path (Get-Location) ".git"
+    $kind = "missing"
+    $content = ""
+    if (Test-Path -LiteralPath $dotGit -PathType Container) { $kind = "dir" }
+    elseif (Test-Path -LiteralPath $dotGit -PathType Leaf) {
+        $kind = "file"
+        try { $content = [System.Convert]::ToBase64String([System.IO.File]::ReadAllBytes($dotGit)) } catch { $content = "unreadable" }
+    }
+    return @{ Kind = $kind; Content = $content; GitDir = (Get-HandoffGitDir) }
+}
+
+function Test-SameGitIdentity {
+    param([object]$Before, [object]$After)
+    if ($null -eq $Before -or $null -eq $After) { return $false }
+    return (([string]$Before.Kind -ceq [string]$After.Kind) -and ([string]$Before.Content -ceq [string]$After.Content) -and ([string]$Before.GitDir -ieq [string]$After.GitDir))
+}
+
+function Get-IntegrityHoldPaths {
+    param([string[]]$GitDirs = @())
+    $paths = [System.Collections.Generic.List[string]]::new()
+    $paths.Add((Join-Path (Get-Location) $IntegrityHoldName))
+    foreach ($gitDir in @(@($GitDirs) + @(Get-HandoffGitDir))) {
+        if ([string]::IsNullOrEmpty($gitDir)) { continue }
+        $candidate = Join-Path $gitDir $IntegrityGitHoldName
+        if (-not ($paths -contains $candidate)) { $paths.Add($candidate) }
+    }
+    return $paths.ToArray()
+}
+
+# Raw text of a hold path: $null when nothing is there, "" when something is there that
+# cannot be read as a file.
+function Get-IntegrityHoldPathRaw {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return "" }
+    try { return [System.IO.File]::ReadAllText($Path) } catch { return "" }
+}
+
+# The reason of the first hold found, or "".
+function Get-IntegrityHoldText {
+    foreach ($path in @(Get-IntegrityHoldPaths)) {
+        $text = Get-IntegrityHoldPathRaw -Path $path
+        if ($null -eq $text) { continue }
+        $reason = ""
+        try { $reason = [string](($text | ConvertFrom-Json -ErrorAction Stop).reason) } catch { $reason = "" }
+        if ([string]::IsNullOrWhiteSpace($reason)) { $reason = "an integrity hold whose record cannot be read ($path)" }
+        return $reason
+    }
+    return ""
+}
+
+function Get-IntegrityHoldError {
+    $text = Get-IntegrityHoldText
+    if ($text -eq "") { return "" }
+    return "An integrity hold stands: $text. The harness could not finish the boundary of an agent turn, so what that turn may have forged (a capture, a record, the Status) is not applied or committed, at any level; a preset change does not clear it. Check the files the hold names, then run .\scripts\handoff.ps1 integrity-clear (typed by you)."
+}
+
+# A file the turn made read-only is made writable again before the harness writes it.
+function Clear-ReadOnlyAttribute {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    if ($env:OS -eq "Windows_NT") {
+        $attributes = [System.IO.File]::GetAttributes($Path)
+        if (($attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+            [System.IO.File]::SetAttributes($Path, ($attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
+        }
+    } else {
+        & chmod u+w -- $Path 2>$null
+    }
+}
+
+# Resets the access list of a path the turn may have changed (Windows: icacls /reset gives it
+# the folder's inherited entries back; elsewhere: chmod u+w). Best effort: the write that
+# follows decides.
+function Reset-ProtocolFileAccess {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    if ($env:OS -eq "Windows_NT") {
+        $icacls = Join-Path $env:SystemRoot "System32\icacls.exe"
+        if (Test-Path -LiteralPath $icacls) { $null = & $icacls $Path /reset /Q 2>&1 }
+    } else {
+        & chmod u+w -- $Path 2>$null
+    }
+    try { Clear-ReadOnlyAttribute -Path $Path } catch { }
+}
+
+# Writes the bytes back (or removes the path when $Bytes is $null); on a refusal, resets the
+# path's access and tries once more. Throws when it still cannot.
+function Set-ProtocolFileBytes {
+    param([string]$Path, [object]$Bytes)
+    # .NET resolves a relative path against the process folder, not the project.
+    if (-not [System.IO.Path]::IsPathRooted($Path)) { $Path = Join-Path (Get-Location).Path $Path }
+    $attempt = {
+        if (Test-Path -LiteralPath $Path -PathType Leaf) { try { Clear-ReadOnlyAttribute -Path $Path } catch { } }
+        if ((Test-Path -LiteralPath $Path) -and -not (Test-Path -LiteralPath $Path -PathType Leaf)) { Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop }
+        if ($null -eq $Bytes) {
+            # File.Delete needs only the right to delete, not to change attributes.
+            if (Test-Path -LiteralPath $Path -PathType Leaf) { [System.IO.File]::Delete($Path) }
+        } else {
+            $parent = Split-Path -Parent $Path
+            if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+            [System.IO.File]::WriteAllBytes($Path, [byte[]]$Bytes)
+        }
+    }
+    try { & $attempt } catch {
+        Reset-ProtocolFileAccess -Path $Path
+        & $attempt
+    }
+}
+
+# Writes the integrity hold. Returns $true only if every place was written.
+function Write-IntegrityHold {
+    param([string]$Reason, [string]$CommandLabel)
+    # v3.20.2 (review fix): the reason and the time, nothing a later command would restore.
+    $json = ([ordered]@{ reason = $Reason; writtenAtUtc = (Get-Date).ToUniversalTime().ToString("o") }) | ConvertTo-Json
+    $failed = [System.Collections.Generic.List[string]]::new()
+    $written = [System.Collections.Generic.List[string]]::new()
+    foreach ($path in @(Get-IntegrityHoldPaths -GitDirs @($script:TurnGitDirBefore))) {
+        try {
+            Set-ProtocolFileBytes -Path $path -Bytes ((New-Object System.Text.UTF8Encoding($false)).GetBytes($json))
+            $written.Add($path)
+        } catch { $failed.Add("${path}: $($_.Exception.Message)") }
+    }
+    Write-Host ""
+    Write-Host "${CommandLabel}: INTEGRITY HOLD - $Reason"
+    foreach ($path in $written) { Write-Host "  Written: $path" }
+    foreach ($failure in $failed) { Write-Host "  NOT WRITTEN: $failure" }
+    if ($failed.Count -gt 0) {
+        Write-Host "  The hold could not be recorded everywhere. Do not run review-apply, master-apply or a commit until you have checked the protocol files by hand."
+    }
+    return ($failed.Count -eq 0)
+}
+
+# v3.20.2 (review fix): writes the integrity hold and stops the command (exit 6).
+function Stop-WithIntegrityHold {
+    param([string]$Reason, [string]$CommandLabel, [string]$Detail = "")
+    $recorded = Write-IntegrityHold -Reason $Reason -CommandLabel $CommandLabel
+    Write-Host ""
+    Write-Host "${CommandLabel}: BOUNDARY FAILURE - $(if ($Detail -ne '') { $Detail } else { $Reason })"
+    if (-not $recorded) { Write-Host "${CommandLabel}: FATAL - the integrity hold could not be written everywhere (see above)." }
+    Write-Host "Stop category: Protocol Repair - check the protocol files by hand (git status, git diff), then run .\scripts\handoff.ps1 integrity-clear."
+    Write-Host ""
+    exit 6
+}
+
+# v3.20.2 (review fix): a capture the harness discards must be gone. A read-only flag or an
+# access list the turn set is reset first (Set-ProtocolFileBytes); if it still cannot be
+# removed, the integrity hold.
+function Remove-TurnCapture {
+    param([string]$Path, [string]$CommandLabel)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    try {
+        if ($env:HANDOFF_TEST_BOUNDARY_FAIL -eq "capture") { throw "HANDOFF_TEST_BOUNDARY_FAIL: the capture was made to stay" }
+        Set-ProtocolFileBytes -Path $Path -Bytes $null
+    } catch {
+        Stop-WithIntegrityHold -Reason "${BoundaryHoldPrefix} after the $CommandLabel turn: the capture $(Split-Path -Leaf $Path) could not be discarded ($($_.Exception.Message))" -CommandLabel $CommandLabel
+    }
+}
+
+# Puts the hold paths back as they were before a turn (the snapshot's "<hold>" entry).
+# Returns whether anything had to be put back; throws when it cannot.
+function Restore-IntegrityHoldFiles {
+    param([hashtable]$Before)
+    $changed = $false
+    foreach ($path in @($Before.Keys)) {
+        $was = $Before[$path]
+        $now = Get-IntegrityHoldPathRaw -Path $path
+        if (($null -eq $was) -and ($null -eq $now)) { continue }
+        if (($null -ne $was) -and ($null -ne $now) -and ([string]$was -ceq [string]$now)) { continue }
+        $bytes = if ($null -eq $was) { $null } else { (New-Object System.Text.UTF8Encoding($false)).GetBytes([string]$was) }
+        Set-ProtocolFileBytes -Path $path -Bytes $bytes
+        $changed = $true
+    }
+    return $changed
+}
+
 # The effective level. -GitFiles takes a git status file list a caller already read.
 function Get-TaskPresetState {
-    param([string[]]$FromLines = $Lines, [object]$GitFiles = $null)
+    param([string[]]$FromLines = $Lines, [object]$GitFiles = $null, [string[]]$ExtraPaths = @(), [string]$QuickBlocked = "")
     $declaration = Get-TaskPresetDeclaration -FromLines $FromLines
     $paths = [System.Collections.Generic.List[string]]::new()
     foreach ($f in @(Get-ReleaseChangedFiles -FromLines $FromLines)) { if (-not $paths.Contains([string]$f)) { $paths.Add([string]$f) } }
+    # v3.20.2 (review fix): a release from HEAD adds HEAD's whole change set, rename and copy
+    # sources included, so a move out of a sensitive area committed by hand still counts.
+    foreach ($f in @($ExtraPaths)) { if (-not [string]::IsNullOrEmpty([string]$f) -and -not ($LocalHandoffFiles -contains [string]$f) -and -not $paths.Contains([string]$f)) { $paths.Add([string]$f) } }
     if ($null -eq $GitFiles) {
         $gitRead = Get-GitChangedFilesForRelease
         $GitFiles = if ($gitRead.Ok) { $gitRead.Files } else { @() }
@@ -269,17 +558,37 @@ function Get-TaskPresetState {
     [System.Array]::Sort($sorted, [System.StringComparer]::Ordinal)
     $reasons = [System.Collections.Generic.List[string]]::new()
     foreach ($p in $sorted) { if ((Get-SensitivePathArea -Path $p) -ne "") { $reasons.Add($p) } }
+    $holdText = ""
     foreach ($line in (Get-SectionLines -Lines $FromLines -Heading "Status")) {
+        # v3.20.2 (review fix): the hold the harness wrote after an agent turn changed the files
+        # the Verifier runs. It holds quick back until the user sets quick again.
+        if ($holdText -eq "" -and $line -match '^- Quick Hold:\s*(.+?)\s*$') { $holdText = $Matches[1] }
         if ($line -match "^- Authorized Operations:\s*(.+)$") {
             $tokens = @($Matches[1] -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() })
             if (($tokens -contains $DatabaseOperationToken) -and -not $reasons.Contains("Authorized Operations: database")) { $reasons.Add("Authorized Operations: database") }
         }
     }
     $required = ($reasons.Count -gt 0)
-    $effective = if ($required -or $declaration.Value -eq "critical") { "critical" } else { "standard" }
+    # v3.20.2: quick counts the same path set, so a rename source counts as a file too.
+    $fileCount = $sorted.Count
+    $quickDeclared = ($declaration.Ok -and $declaration.Value -eq "quick")
+    $quickOverCap = ($quickDeclared -and -not $required -and $fileCount -gt $QuickFileCap)
+    # v3.20.2 (review fix): .npmrc and its kin change what the checks run without showing in
+    # the code under review, so a task that changes one is not quick.
+    $packageConfigHits = @($sorted | Where-Object { @(".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmrc") -icontains (([string]$_).Replace('\', '/').Split('/') | Select-Object -Last 1) })
+    if ($holdText -ne "") { $QuickBlocked = $holdText }
+    if ($QuickBlocked -eq "" -and $packageConfigHits.Count -gt 0) { $QuickBlocked = "the task changes $($packageConfigHits[0])" }
+    $quickRefused = ($quickDeclared -and -not $required -and -not $quickOverCap -and $QuickBlocked -ne "")
+    $effective = if ($required -or $declaration.Value -eq "critical") { "critical" } elseif ($quickDeclared -and -not $quickOverCap -and -not $quickRefused) { "quick" } else { "standard" }
     $display = $effective
     if ($required) {
         $display = "critical (required: $($reasons[0])$(if ($reasons.Count -gt 1) { ", +$($reasons.Count - 1) more" }))"
+    } elseif ($effective -eq "quick") {
+        $display = $QuickDisplay
+    } elseif ($quickOverCap) {
+        $display = "standard (quick declared, $fileCount files > $QuickFileCap)"
+    } elseif ($quickRefused) {
+        $display = "standard (quick declared, $QuickBlocked)"
     }
     if (-not $declaration.Ok) { $display = "INVALID - $($declaration.Error)" }
     return @{
@@ -291,7 +600,19 @@ function Get-TaskPresetState {
         Required = $required
         Reasons = $reasons.ToArray()
         Display = $display
+        FileCount = $fileCount
+        QuickDeclared = $quickDeclared
+        QuickOverCap = $quickOverCap
+        HoldText = $holdText
+        QuickHeld = ($quickDeclared -and -not $required -and $holdText -ne "")
     }
+}
+
+# v3.20.2 (review fix): what commit and release say while a Quick Hold stands.
+function Get-QuickHoldError {
+    param([hashtable]$PresetState)
+    return "This task was declared quick, but $($PresetState.HoldText). The files the Verifier runs (node_modules, an .npmrc) may have changed where git does not show them, so its PASS proves nothing until they are reinstalled. A review settles it too: .\scripts\handoff.ps1 preset -Set standard, then review-run; a held task still declared quick is never committed. Reinstall the dependencies yourself (npm ci), check what the turn changed, then set quick again, typed by you: .\scripts\handoff.ps1 preset -Set quick."
+
 }
 
 # --- Dynamic model routing ---
@@ -865,6 +1186,193 @@ function Write-CriticalCommitBlock {
     Write-Host ""
 }
 
+# --- v3.20.2: the quick level's commit condition ---
+#
+# A quick task has no Reviewer, so the evidence the commit rests on is the Verifier's: a
+# VERIFY_LAST.json that the strict reader accepts, with result pass, for this task, this HEAD
+# and exactly the bytes git status shows now (Get-VerifyRecordStatus). Every other answer
+# (STALE, FAIL, NO CHECKS, NOT RUN, NO RECORD, UNREADABLE) refuses and names verify.
+# -FromHead is the release of a quick commit already made: the tree is clean, so the record
+# must name the parent of HEAD, the file set HEAD committed, and the bytes now on disk.
+# v3.20.2 (review fix): a check the operator skipped through HANDOFF_VERIFY_SKIP is not
+# evidence, so a quick gate never counts a PASS that skipped one. Plain verify keeps the skip.
+function Get-QuickSkipError {
+    param($Record)
+    if ($null -eq $Record) { return "" }
+    $skippedNames = @(@($Record.skipped) | Where-Object { -not [string]::IsNullOrEmpty([string]$_) })
+    if ($skippedNames.Count -eq 0) { return "" }
+    return "Quick task: the Verifier's PASS skipped $([string]::Join(', ', $skippedNames)) through HANDOFF_VERIFY_SKIP, and a quick task needs every check to run. Unset HANDOFF_VERIFY_SKIP and run: .\scripts\handoff.ps1 verify"
+}
+
+function Get-QuickVerifierErrors {
+    param([switch]$FromHead, [object[]]$Files = @())
+    $errors = [System.Collections.Generic.List[string]]::new()
+    $fix = "Run: .\scripts\handoff.ps1 verify"
+    if (-not $FromHead) {
+        $verifyStatus = Get-VerifyRecordStatus
+        if ($verifyStatus.Status -ne "pass") {
+            $line = "Verifier: UNREADABLE"
+            try { $line = Get-VerifierLine -VerifyStatus $verifyStatus } catch { }
+            $errors.Add("Quick task: there is no independent review, so the commit needs a Verifier PASS for exactly these bytes, and the record says: $line. $fix")
+        } else {
+            $skipError = Get-QuickSkipError -Record $verifyStatus.Record
+            if ($skipError -ne "") { $errors.Add($skipError) }
+        }
+        return ,$errors
+    }
+    # v3.20.2 (review fix): after the quick commit, 'verify' on the clean tree writes a record
+    # bound to HEAD itself; a valid PASS there covers exactly what is released, too.
+    $headStatus = Get-VerifyRecordStatus
+    if ($headStatus.Status -eq "pass") {
+        $skipError = Get-QuickSkipError -Record $headStatus.Record
+        if ($skipError -ne "") { $errors.Add($skipError) }
+        return ,$errors
+    }
+    $why = ""
+    $path = Join-Path (Get-Location) $VerifyRecordName
+    $record = $null
+    if (Test-VerifyProjectIsSubfolder) { $why = "this project is not the top-level folder of its git repository, so no record is read here" }
+    elseif (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $why = "there is no $VerifyRecordName" }
+    else {
+        try { $record = [System.IO.File]::ReadAllText($path) | ConvertFrom-Json -ErrorAction Stop } catch { $record = $null }
+        if ($null -eq $record -or -not (Test-VerifyRecordShape -Record $record)) { $why = "$VerifyRecordName is not a valid Verifier record" }
+    }
+    if ($why -eq "") {
+        $parent = "none"
+        try {
+            $p = (& git rev-parse --verify -q "HEAD~1" 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and $p -match '^[0-9a-f]{40,64}$') { $parent = $p }
+        } catch { }
+        $recorded = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+        foreach ($entry in @($record.files)) { $recorded[[string]$entry.path] = [string]$entry.sha256 }
+        if ([string]$record.result -cne "pass") { $why = "its result is $($record.result), not pass" }
+        elseif ([string]$record.task -cne [string]$CurrentTask) { $why = "it was written for another task" }
+        elseif ([string]$record.head -cne $parent) { $why = "it was not written on the commit before HEAD" }
+        elseif (-not (Test-SameFileSet -Expected @($Files) -Actual @($recorded.Keys))) { $why = "it names other files than HEAD committed" }
+        elseif ((Get-QuickSkipError -Record $record) -ne "") { $why = "it skipped a check through HANDOFF_VERIFY_SKIP, and a quick task needs every check to run" }
+        else {
+            foreach ($f in @($Files)) { if ($recorded[[string]$f] -cne (Get-ReviewFileHash -RelativePath $f)) { $why = "files changed since the verification"; break } }
+        }
+    }
+    if ($why -ne "") {
+        $errors.Add("Quick task: the release needs a Verifier PASS for exactly the bytes HEAD committed, and $why. $fix")
+    }
+    return ,$errors
+}
+
+# v3.20.2 (review fix): the record is a local file that anything with a shell can write, so
+# the commands that commit or release a quick task do not rest on it. commit-approved and
+# release run the Verifier themselves, at that moment, on the bytes about to be committed or
+# released, and go on only on that PASS, bound to the tree as it is when the checks end.
+function Invoke-QuickFreshVerification {
+    param([string]$CommandLabel)
+    $result = @{ Ok = $false; Reason = "" }
+    $other = Get-RunMarkerState
+    if ($other.Alive -and $other.ProcessId -ne $PID) {
+        $result.Reason = "Quick task: a turn or a verify is running now ($($other.Kind), process $($other.ProcessId)); the commit runs its own checks and waits for that to finish."
+        return $result
+    }
+    Write-Host ""
+    Write-Host "Quick task: $CommandLabel runs the Verifier now, on these bytes; it goes on only if every check passes."
+    $fresh = Invoke-Verifier -WrittenBy "handoff.ps1 verify" -CheckNames $VerifierCheckOrder -Purpose "the quick $CommandLabel"
+    if (-not $fresh.Ok) { $result.Reason = "Quick task: the Verifier could not run: $($fresh.Error)"; return $result }
+    if ($fresh.Result -ne "pass") { $result.Reason = "Quick task: the checks $CommandLabel ran did not pass (result: $($fresh.Result)). Fix them, then run it again."; return $result }
+    $freshRecord = Get-VerifyRecordStatus
+    $freshSkip = Get-QuickSkipError -Record $freshRecord.Record
+    if ($freshSkip -ne "") { $result.Reason = $freshSkip; return $result }
+    if ($fresh.RecordState -ne "written") { $result.Reason = "Quick task: the checks passed, but no record could be bound to this tree ($($fresh.RecordState)), so nothing shows what they ran against."; return $result }
+    $after = Get-VerifyRecordStatus
+    if ($after.Status -ne "pass") {
+        $line = "Verifier: UNREADABLE"
+        try { $line = Get-VerifierLine -VerifyStatus $after } catch { }
+        $result.Reason = "Quick task: the tree changed while the checks ran: $line"
+        return $result
+    }
+    Write-Host (Get-VerifierLine -VerifyStatus $after)
+    $result.Ok = $true
+    return $result
+}
+
+# The quick counterpart of Get-CriticalCommitBlock: status, user-next and work do not offer a
+# quick commit that commit-check refuses. Returns "" when the task is not a quick task waiting
+# for its commit, or when the Verifier condition holds.
+function Test-QuickAtUser {
+    if (-not ((@("IMPLEMENTED", "REVIEW_DONE") -contains $State) -and $WaitingFor -eq "User")) { return $false }
+    $presetState = Get-TaskPresetState
+    return ($presetState.Ok -and $presetState.Effective -eq "quick")
+}
+
+# Waiting for its commit: something to commit is still in the tree.
+function Test-QuickCommitState {
+    if (-not (Test-QuickAtUser)) { return $false }
+    $tree = Get-WorkingTreeState
+    return (-not $tree.Ok -or $tree.Files.Count -gt 0)
+}
+
+# Closed: committed from IMPLEMENTED, so nothing of the task is left in the tree. task-next,
+# start and work treat it as a finished task.
+function Test-QuickClosed {
+    if (-not (Test-QuickAtUser)) { return $false }
+    $tree = Get-WorkingTreeState
+    return ($tree.Ok -and $tree.Files.Count -eq 0)
+}
+
+function Get-QuickCommitBlock {
+    if (-not (Test-QuickCommitState)) { return "" }
+    $reasons = Get-QuickVerifierErrors
+    if ($reasons.Count -eq 0) { return "" }
+    return $reasons[0]
+}
+
+function Write-QuickCommitGuidance {
+    param([string]$Label = "Next action")
+    $block = Get-QuickCommitBlock
+    if ($block -ne "") {
+        Write-Host "${Label}: run the Verifier on these bytes; the quick commit needs its PASS."
+        Write-Host "Reason:      $block"
+        Write-Host ""
+        Write-Host "Run:"
+        Write-Host "  .\scripts\handoff.ps1 verify"
+    } else {
+        Write-Host "${Label}: you are the reviewer. Read the diff, then approve the guarded local commit."
+        Write-Host ""
+        Write-Host "Run:"
+        Write-Host "  git diff"
+        Write-Host "  cd `"$((Get-Location).Path)`"; .\scripts\handoff.ps1 commit-approved -Message `"$(Get-SafeCommitMessage)`" -Authorize `"I_AUTHORIZE_COMMIT`""
+    }
+    Write-Host ""
+    Write-Host "For an independent review instead: .\scripts\handoff.ps1 preset -Set standard"
+    Write-Host ""
+}
+
+# A quick task the Implementer left at READY_FOR_REVIEW (a window turn) has no Reviewer to
+# wait for, and IMPLEMENTED on any other level has no commit. Both say what moves them.
+function Write-QuickStateGuidance {
+    param([hashtable]$PresetState, [string]$Label = "Next action")
+    if ($PresetState.Ok -and $PresetState.Effective -eq "quick" -and $State -eq "READY_FOR_REVIEW") {
+        Write-Host "${Label}: this task is quick, so no Reviewer takes it. Move it to IMPLEMENTED / Waiting For: User:"
+        Write-Host ""
+        Write-Host "Run:"
+        Write-Host "  .\scripts\handoff.ps1 preset -Set quick"
+        Write-Host ""
+        Write-Host "Then .\scripts\handoff.ps1 verify, read the diff, and commit. For a review instead: .\scripts\handoff.ps1 preset -Set standard"
+        Write-Host ""
+        return $true
+    }
+    if ($PresetState.Ok -and $PresetState.Effective -ne "quick" -and $State -eq "IMPLEMENTED") {
+        Write-Host "${Label}: IMPLEMENTED is committed only on a quick task, and this task is $($PresetState.Display)."
+        Write-Host "             It needs its review: set State: READY_FOR_REVIEW / Waiting For: Reviewer in AI_HANDOFF.md,"
+        if ($PresetState.QuickDeclared) {
+            Write-Host "             or run .\scripts\handoff.ps1 preset -Set $($PresetState.Effective), which moves it there."
+        } else {
+            Write-Host "             then run .\scripts\handoff.ps1 review-run."
+        }
+        Write-Host ""
+        return $true
+    }
+    return $false
+}
+
 function Write-SingleVendorCommitBlock {
     param([string]$Reason)
     Write-Host "Do this next: the review must come from the harness before this can be committed."
@@ -1127,6 +1635,8 @@ $LocalHandoffFiles = $LocalHandoffFiles + @($LauncherFileName)
 # hashes it, so a Reviewer turn cannot rewrite the record review-run wrote before it.
 $VerifyRecordName = "VERIFY_LAST.json"
 $LocalHandoffFiles = $LocalHandoffFiles + @($VerifyRecordName)
+# v3.20.2 (review fix): the integrity hold the harness writes after a turn it could not finish.
+$LocalHandoffFiles = $LocalHandoffFiles + @("HANDOFF_INTEGRITY_HOLD.json")
 # v3.20.1: the security pass's captures, for the same reasons; the read-only boundary of the
 # first pass hashes them, and that of the second pass hashes the first pass's captures.
 $LocalHandoffFiles = $LocalHandoffFiles + @($SecurityReviewJsonlName, $SecurityReviewLastName)
@@ -1260,7 +1770,11 @@ function ConvertFrom-GitStatusFields {
 # discards on purpose. Only the task preset reads them: a file renamed out of a sensitive
 # area still changes that area (the commit deletes it there), so the old path must count.
 function ConvertFrom-GitStatusRenameSources {
-    param([string[]]$Fields)
+    # -RenamesOnly (v3.20.2 review fix): the source of a rename only, never of a copy. A copy
+    # leaves its source unchanged, and git reports it before the commit only under a copy-
+    # detection setting, so the bytes a review or a check is bound to leave copy sources out;
+    # the level and the 5-file count still count them (the default, both kinds).
+    param([string[]]$Fields, [switch]$RenamesOnly)
     $sources = [System.Collections.Generic.List[string]]::new()
     $i = 0
     while ($i -lt $Fields.Count) {
@@ -1270,9 +1784,10 @@ function ConvertFrom-GitStatusRenameSources {
         $x = $entry.Substring(0, 1)
         $y = $entry.Substring(1, 1)
         if (($x -eq "R") -or ($x -eq "C") -or ($y -eq "R") -or ($y -eq "C")) {
+            $isRename = (($x -eq "R") -or ($y -eq "R"))
             if ($i -lt $Fields.Count) {
                 $source = $Fields[$i]
-                if (-not [string]::IsNullOrEmpty($source) -and -not ($LocalHandoffFiles -contains $source)) { $sources.Add($source) }
+                if (-not [string]::IsNullOrEmpty($source) -and -not ($LocalHandoffFiles -contains $source) -and ($isRename -or -not $RenamesOnly)) { $sources.Add($source) }
             }
             $i++
         }
@@ -1500,6 +2015,150 @@ function Compare-ReadOnlyBoundary {
     return @($changed | Sort-Object -Unique)
 }
 
+# --- v3.20.2 (review fix): an agent turn may write only what its role owns ---
+#
+# A file an agent turn writes is a file a later command may trust: review-apply reads
+# REVIEW_LAST.md, master-apply MASTER_LAST.md, commit-check the harness records and
+# VERIFY_LAST.json, task-next AI_SEQUENCE.md. So before every agent turn the harness runs
+# (the Implementer in cycle, run-next and loop; the Reviewer in review-run, both passes; the
+# Master in master-run), the bytes of every such file are kept in memory, and right after the
+# agent process ends, on every path, each one the turn had no right to change is put back
+# (deleted if it did not exist). An Implementer owns the code and AI_HANDOFF.md outside its
+# Status (Restore-AgentTurnBoundary checks the Status); a Reviewer or Master turn owns only
+# the capture files the harness itself names for it. A harness killed mid-turn restores
+# nothing; and these are local files with no secret behind them, so this stops an agent turn
+# the harness runs, not a person at the keyboard or an agent in a chat window.
+$ProtocolEvidenceFiles = @("AI_HANDOFF.md", "NEXT_TURN.md", "AI_SEQUENCE.md", ".ai/roles/ROLE_ASSIGNMENT.md",
+    $ReviewLastName, $ReviewJsonlName, $SecurityReviewLastName, $SecurityReviewJsonlName, $LegacyReviewLastName, $LegacyReviewJsonlName,
+    $MasterLastName, $MasterJsonlName, $LegacyMasterLastName, $LegacyMasterJsonlName, $VerifyRecordName)
+
+function Save-ProtocolSnapshot {
+    $snapshot = [ordered]@{}
+    foreach ($rel in $ProtocolEvidenceFiles) {
+        $full = Join-Path (Get-Location) $rel
+        $bytes = $null
+        if (Test-Path -LiteralPath $full -PathType Leaf) {
+            try { $bytes = [System.IO.File]::ReadAllBytes($full) } catch { $bytes = $null }
+        }
+        $snapshot[$rel] = $bytes
+    }
+    # v3.20.2 (review fix): what .git points to, and the integrity hold files, before the turn.
+    $gitIdentity = Get-GitIdentity
+    $snapshot["<git>"] = $gitIdentity
+    $script:TurnGitDirBefore = [string]$gitIdentity.GitDir
+    $script:TurnContainment = ""
+    $script:TurnUncontained = ""
+    $script:TurnProcess = $null
+    $holdBefore = @{}
+    foreach ($path in @(Get-IntegrityHoldPaths -GitDirs @($gitIdentity.GitDir))) { $holdBefore[$path] = Get-IntegrityHoldPathRaw -Path $path }
+    $snapshot["<hold>"] = $holdBefore
+    return $snapshot
+}
+
+# Returns the paths it put back (callers wrap the result in @()), and names them.
+function Restore-ProtocolSnapshot {
+    param([System.Collections.IDictionary]$Snapshot, [string[]]$Owned = @(), [string]$CommandLabel, [string]$TurnLabel)
+    Stop-SurvivingTurnProcess
+    $restored = [System.Collections.Generic.List[string]]::new()
+    if ($null -eq $Snapshot) { return }
+    foreach ($rel in @($Snapshot.Keys)) {
+        if (([string]$rel).StartsWith("<")) { continue }
+        if ($Owned -contains $rel) { continue }
+        $full = Join-Path (Get-Location) $rel
+        $before = $Snapshot[$rel]
+        $isFile = Test-Path -LiteralPath $full -PathType Leaf
+        $exists = Test-Path -LiteralPath $full
+        $same = $false
+        if ($null -eq $before) {
+            $same = -not $exists
+        } elseif ($isFile) {
+            try { $same = ([System.Convert]::ToBase64String([System.IO.File]::ReadAllBytes($full)) -ceq [System.Convert]::ToBase64String([byte[]]$before)) } catch { $same = $false }
+        }
+        if ($same) { continue }
+        try {
+            # v3.20.2 (review fix): a read-only attribute or an access list the turn set is reset
+            # (icacls /reset on Windows) before the second try.
+            Set-ProtocolFileBytes -Path $full -Bytes $before
+            $restored.Add($rel)
+        } catch {
+            $restored.Add("$rel (COULD NOT BE PUT BACK: $($_.Exception.Message))")
+        }
+    }
+    if ($Snapshot.Contains("<hold>")) {
+        try {
+            if (Restore-IntegrityHoldFiles -Before $Snapshot["<hold>"]) { $restored.Add("$IntegrityHoldName (the integrity hold)") }
+        } catch { $restored.Add("$IntegrityHoldName (COULD NOT BE PUT BACK: $($_.Exception.Message))") }
+    }
+    if ($Snapshot.Contains("<git>")) {
+        $gitBefore = $Snapshot["<git>"]
+        $gitNow = Get-GitIdentity
+        if (-not (Test-SameGitIdentity -Before $gitBefore -After $gitNow)) {
+            if ($gitBefore.Kind -eq "file" -and $gitNow.Kind -ne "dir") {
+                try { Set-ProtocolFileBytes -Path (Join-Path (Get-Location) ".git") -Bytes ([System.Convert]::FromBase64String([string]$gitBefore.Content)) } catch { }
+            }
+            $restored.Add(".git (INTEGRITY FAILURE: the turn changed what .git is or points to: before $($gitBefore.Kind) -> $($gitBefore.GitDir), after $($gitNow.Kind) -> $($gitNow.GitDir))")
+        }
+    }
+    if ($restored.Count -gt 0) {
+        Write-Host ""
+        Write-Host "${CommandLabel}: BOUNDARY - the $TurnLabel turn changed protocol files that only the harness or the user may write. They were put back as they were before the turn:"
+        foreach ($path in $restored) { Write-Host "  - $path" }
+    }
+    return $restored.ToArray()
+}
+
+# v3.20.2 (review fix): a .jsonl a Reviewer or Master turn owns is the harness's diagnostic log
+# of that turn, and the harness appends its evidence record to it after the turn. The turn could
+# have written an evidence-shaped line of its own, so every such line is removed before the
+# harness writes; review-apply and master-apply then trust only the record the harness wrote.
+function Remove-AgentEvidenceLines {
+    param([string]$JsonlPath, [string]$Pattern, [string]$CommandLabel)
+    # v3.20.2 (review fix): a .jsonl the harness cannot clean holds evidence the turn may have
+    # forged, so a failure here is the integrity hold, not an error after the checks passed.
+    try {
+        if ($env:HANDOFF_TEST_BOUNDARY_FAIL -eq "sanitize") { throw "HANDOFF_TEST_BOUNDARY_FAIL: the evidence lines were made to stay" }
+        if (-not (Test-Path -LiteralPath $JsonlPath -PathType Leaf)) { return }
+        $all = @(Get-Content -Encoding UTF8 -LiteralPath $JsonlPath -ErrorAction Stop)
+        $keep = @($all | Where-Object { $_ -notmatch $Pattern })
+        if ($keep.Count -eq $all.Count) { return }
+        try { Set-Content -LiteralPath $JsonlPath -Value $keep -Encoding utf8 -ErrorAction Stop } catch {
+            Reset-ProtocolFileAccess -Path $JsonlPath
+            Set-Content -LiteralPath $JsonlPath -Value $keep -Encoding utf8 -ErrorAction Stop
+        }
+        Write-Host "${CommandLabel}: BOUNDARY - $($all.Count - $keep.Count) evidence record line(s) in $(Split-Path -Leaf $JsonlPath) were not written by the harness and were removed."
+    } catch {
+        Stop-WithIntegrityHold -Reason "${BoundaryHoldPrefix} after the $CommandLabel turn: the evidence lines in $(Split-Path -Leaf $JsonlPath) could not be removed ($($_.Exception.Message))" -CommandLabel $CommandLabel
+    }
+}
+
+# v3.20.2 (review fix): a protocol file that could not be put back stops the command: the
+# run must not go on with a record the turn may have forged.
+function Assert-ProtocolRestored {
+    param([string[]]$Restored, [string]$CommandLabel)
+    $failed = @(@($Restored) | Where-Object { $_ -match 'COULD NOT BE PUT BACK|INTEGRITY FAILURE' })
+    if ($failed.Count -eq 0) { return }
+    # v3.20.2 (review fix): an integrity hold, under every level and for every turn type.
+    Stop-WithIntegrityHold -Reason "${BoundaryHoldPrefix} after the $CommandLabel turn: $($failed[0])" -CommandLabel $CommandLabel -Detail "protocol files the turn changed could not be put back: $([string]::Join('; ', $failed))"
+}
+
+# v3.20.2 (review fix): a Reviewer or Master turn whose processes were not held in a job (or
+# whose job could not be ended) may have left a process that writes after the checks.
+function Assert-TurnContained {
+    param([string]$CommandLabel)
+    if ([string]$script:TurnContainment -eq "") { return }
+    Stop-WithIntegrityHold -Reason "${BoundaryHoldPrefix} after the $CommandLabel turn: $($script:TurnContainment)" -CommandLabel $CommandLabel
+}
+
+# The SOURCE paths of staged renames git status shows, local coordination files excluded. The
+# Verifier's record and every review record bind them (as MISSING when the file moved away),
+# so a deletion staged after a check or a review makes it stale. A copy's source is unchanged
+# by the copy and is not bound; it counts only for the level (sensitivity and the quick cap).
+function Get-StatusRenameSourcePaths {
+    $statusRead = Get-GitStatusFields
+    if (-not $statusRead.Ok) { return }
+    return @(ConvertFrom-GitStatusRenameSources -Fields $statusRead.Fields -RenamesOnly)
+}
+
 function Test-ClaudeAvailable {
     $null = npx --yes @anthropic-ai/claude-code --version 2>&1
     return ($LASTEXITCODE -eq 0)
@@ -1555,12 +2214,17 @@ function Stop-ProcessTree {
 # Windows Job Objects provide a WMI-independent process-tree boundary. This is
 # important in restricted environments where Win32_Process enumeration and
 # taskkill /T can both be denied even for descendants of the current process.
-function New-HandoffProcessJob {
-    param([System.Diagnostics.Process]$Process)
-    if ($env:OS -ne "Windows_NT" -or $null -eq $Process) { return [IntPtr]::Zero }
+# v3.20.2 (review fix): the job is created with KILL_ON_JOB_CLOSE and no breakaway, and it is
+# terminated when the agent process ends normally too, so a detached child the turn started
+# (a delayed writer) dies before the harness fingerprints and checks what the turn left.
+# v3.20.2 (review fix): the job type is compiled before an agent process starts, so the
+# process is placed in its job at once (compiling takes about a second the first time, and a
+# fast process could start children, or end, in that time).
+function Initialize-HandoffJobType {
+    if ($env:OS -ne "Windows_NT") { return $false }
+    if ("HandoffWindowsJob" -as [type]) { return $true }
     try {
-        if (-not ("HandoffWindowsJob" -as [type])) {
-            Add-Type -TypeDefinition @'
+        Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 
@@ -1579,11 +2243,71 @@ public static class HandoffWindowsJob {
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool CloseHandle(IntPtr handle);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BasicLimits {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IoCounters {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct ExtendedLimits {
+        public BasicLimits BasicLimitInformation;
+        public IoCounters IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref ExtendedLimits info, uint length);
+
+    // JobObjectExtendedLimitInformation (9) with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x2000) and
+    // no breakaway flag: every process the agent starts stays in the job and dies with it.
+    public static bool SetKillOnClose(IntPtr job) {
+        ExtendedLimits info = new ExtendedLimits();
+        info.BasicLimitInformation.LimitFlags = 0x2000;
+        return SetInformationJobObject(job, 9, ref info, (uint)Marshal.SizeOf(typeof(ExtendedLimits)));
+    }
 }
 '@
-        }
+        return $true
+    } catch { return $false }
+}
+
+function New-HandoffProcessJob {
+    param([System.Diagnostics.Process]$Process)
+    if ($env:OS -ne "Windows_NT" -or $null -eq $Process -or $env:HANDOFF_TEST_PLATFORM -eq "no-job") { return [IntPtr]::Zero }
+    # The handle first, so the exit code stays readable whatever happens below.
+    try { $null = $Process.Handle } catch { }
+    try {
+        if (-not (Initialize-HandoffJobType)) { return [IntPtr]::Zero }
         $job = [HandoffWindowsJob]::CreateJobObject([IntPtr]::Zero, $null)
         if ($job -eq [IntPtr]::Zero) { return [IntPtr]::Zero }
+        # v3.20.2 (review fix): closing the job kills every process still in it.
+        if (-not [HandoffWindowsJob]::SetKillOnClose($job)) {
+            [HandoffWindowsJob]::CloseHandle($job) | Out-Null
+            return [IntPtr]::Zero
+        }
         if (-not [HandoffWindowsJob]::AssignProcessToJobObject($job, $Process.Handle)) {
             [HandoffWindowsJob]::CloseHandle($job) | Out-Null
             return [IntPtr]::Zero
@@ -1603,6 +2327,142 @@ function Stop-HandoffProcessJob {
         return [bool]$terminated
     } catch {
         try { [HandoffWindowsJob]::CloseHandle($Job) | Out-Null } catch { }
+        return $false
+    }
+}
+
+# v3.20.2 (review fix): on Windows, "" when the turn's processes are held in a job that kills
+# them all when the turn ends; otherwise why not. On every turn and every level that reason
+# is an integrity hold (and on a quick task a Quick Hold too). Off Windows see
+# Test-NoJobPlatform: $script:TurnUncontained says so, and only a quick turn is held for it.
+$script:TurnContainment = ""
+$script:TurnUncontained = ""
+$script:TurnProcess = $null
+$script:TurnGitDirBefore = ""
+# v3.20.2 (review fix): pwsh off Windows has no job object. There "no job" is not a failure:
+# standard, critical, Reviewer and Master turns go on as in v3.20.1 (their check is the review
+# and the agent's sandbox), a quick Implementer turn ends with a Quick Hold, and the processes
+# the agent started are stopped by parent process id as a best effort. The agent process itself
+# is always killed and its end confirmed (Stop-UncontainedTurn); if it cannot be confirmed,
+# that is an integrity hold at every level. HANDOFF_TEST_PLATFORM=no-job lets the suite take
+# this path on Windows (no job is created then).
+function Test-NoJobPlatform {
+    return (($env:OS -ne "Windows_NT") -or ($env:HANDOFF_TEST_PLATFORM -eq "no-job"))
+}
+
+# The process ids under a live process, read before it is killed (afterwards its children are
+# handed to another parent and cannot be found by its id). Best effort: [] when unknown.
+function Get-UncontainedChildIds {
+    param([int]$ProcessId)
+    if ($ProcessId -le 0) { return @() }
+    try {
+        if ($env:OS -eq "Windows_NT") { return @(Get-ChildProcessIds -ParentProcessId $ProcessId) }
+        $pgrep = Get-Command pgrep -ErrorAction SilentlyContinue
+        if ($null -eq $pgrep) { return @() }
+        $found = [System.Collections.Generic.List[int]]::new()
+        $queue = [System.Collections.Generic.Queue[int]]::new()
+        $queue.Enqueue($ProcessId)
+        while ($queue.Count -gt 0) {
+            $parentId = $queue.Dequeue()
+            foreach ($line in @(& $pgrep.Source -P $parentId 2>$null)) {
+                $childId = 0
+                if ([int]::TryParse(([string]$line).Trim(), [ref]$childId) -and -not $found.Contains($childId)) { $found.Add($childId); $queue.Enqueue($childId) }
+            }
+        }
+        return $found.ToArray()
+    } catch { return @() }
+}
+
+# v3.20.2 (review fix): the end of a turn with no job object. The agent process itself is
+# killed and its end confirmed (a bounded wait); then the processes found under it before the
+# kill are stopped, best effort (a failure there is a warning). An agent process whose end
+# cannot be confirmed is a containment failure, so an integrity hold at every level.
+function Stop-UncontainedTurn {
+    $root = $script:TurnProcess
+    if ($null -eq $root) { return }
+    $children = @()
+    try { if (-not $root.HasExited) { $children = @(Get-UncontainedChildIds -ProcessId $root.Id) } } catch { }
+    $ended = $false
+    try {
+        if (-not $root.HasExited) { $root.Kill() }
+        $ended = $root.WaitForExit(10000)
+    } catch {
+        try { $ended = $root.HasExited } catch { $ended = $false }
+    }
+    if ($env:HANDOFF_TEST_BOUNDARY_FAIL -eq "rootkill") { $ended = $false }
+    if (-not $ended) { Set-TurnContainment -Reason "the agent process could not be confirmed stopped when its turn ended" }
+    foreach ($childId in ($children | Select-Object -Unique)) {
+        try { Stop-Process -Id $childId -Force -ErrorAction Stop } catch {
+            $still = $null
+            try { $still = Get-Process -Id $childId -ErrorAction SilentlyContinue } catch { }
+            if ($null -ne $still) { Write-Host "WARNING: process $childId the agent started could not be stopped; it may still run." }
+        }
+    }
+}
+
+function Get-TurnContainmentFailure {
+    param([IntPtr]$Job, [System.Diagnostics.Process]$Process = $null)
+    if ($null -ne $Process) { $script:TurnProcess = $Process }
+    if ($env:HANDOFF_TEST_BOUNDARY_FAIL -eq "job") { return "the agent process could not be placed in a job object, so the processes it started could not be stopped when its turn ended" }
+    if (Test-NoJobPlatform) {
+        $script:TurnUncontained = "this system has no job object, so the processes the agent started may outlive its turn"
+        return ""
+    }
+    if ($Job -ne [IntPtr]::Zero) { return "" }
+    # A process that ended before it could be placed in its job (a very short turn): what it
+    # started is looked up by its parent process id and stopped, as a best effort only. That is
+    # not containment: a child that already ended breaks the lookup of what it started, and
+    # errors are not reported. The turn goes on as a turn with no job would off Windows.
+    if ($null -ne $Process) {
+        try { if ($Process.HasExited) { Stop-ProcessTree -ProcessId $Process.Id; return "" } } catch { }
+    }
+    return "the agent process could not be placed in a job object, so the processes it started could not be stopped when its turn ended"
+}
+
+function Set-TurnContainment {
+    param([string]$Reason)
+    if ($Reason -ne "" -and [string]$script:TurnContainment -eq "") { $script:TurnContainment = $Reason }
+}
+
+# Ends the turn's job; a job that could not be ended is a containment failure.
+function Stop-TurnProcessJob {
+    param([IntPtr]$Job)
+    if (Test-NoJobPlatform) {
+        if ($Job -ne [IntPtr]::Zero) { [void](Stop-HandoffProcessJob -Job $Job) }
+        Stop-UncontainedTurn
+        return $true
+    }
+    $stopped = Stop-HandoffProcessJob -Job $Job
+    if ($env:HANDOFF_TEST_BOUNDARY_FAIL -eq "terminate") { $stopped = $false }
+    if (-not $stopped -and ($Job -ne [IntPtr]::Zero -or $env:HANDOFF_TEST_BOUNDARY_FAIL -eq "terminate")) { Set-TurnContainment -Reason "the processes the agent started could not be stopped when its turn ended (the job could not be ended)" }
+    return $stopped
+}
+
+# v3.20.2 (review fix): the first step of every turn boundary, before anything is put back. An
+# agent process still running then (an error skipped the normal stop) is killed with what it
+# started, and that is a containment failure (an integrity hold): the turn's end was not
+# controlled. It never throws.
+function Stop-SurvivingTurnProcess {
+    $root = $script:TurnProcess
+    if ($null -eq $root) { return }
+    $alive = $false
+    try { $alive = -not $root.HasExited } catch { $alive = $false }
+    if ($env:HANDOFF_TEST_BOUNDARY_FAIL -eq "survivor") { $alive = $true }
+    if (-not $alive) { return }
+    Set-TurnContainment -Reason "the agent process was still running when its turn's boundary began, so it was stopped there"
+    try { Stop-UncontainedTurn } catch { Set-TurnContainment -Reason "the agent process could not be confirmed stopped when its turn ended" }
+}
+
+# v3.20.2 (review fix): waits for a turn's agent process and never throws. A wait that fails
+# counts as a timeout, so the caller still stops the process, and it is a containment failure
+# (an integrity hold), since the turn's end could not be observed.
+function Wait-TurnExit {
+    param([System.Diagnostics.Process]$Process, [int]$Seconds)
+    try {
+        if ($env:HANDOFF_TEST_BOUNDARY_FAIL -eq "wait") { throw "test: wait failed" }
+        return [bool]$Process.WaitForExit($Seconds * 1000)
+    } catch {
+        Set-TurnContainment -Reason "waiting for the agent process failed ($_), so its turn's end could not be observed"
         return $false
     }
 }
@@ -2688,20 +3548,41 @@ function Read-DepthQuery {
         }
     }
 }
-`$depthButton.Add_Click({
+# v3.20.2: three choices in a menu; quick is the user's own choice, and preset refuses it
+# on a sensitive task.
+function Set-DepthLevel {
+    param([string]`$next)
     `$current = `$script:depthLevel
-    if (`$current -eq '' -or `$script:depthForced) { return }
-    `$next = if (`$current -eq 'critical') { 'standard' } else { 'critical' }
+    if (`$current -eq '' -or `$script:depthForced -or `$next -eq `$current) { return }
+    `$note = if (`$next -eq 'quick') { "`r`n`r`nquick: no independent review. You are the reviewer." } else { '' }
     `$answer = [System.Windows.Forms.MessageBox]::Show(
-        ("Change the task's depth from " + `$current + " to " + `$next + "?"),
+        ("Change the task's depth from " + `$current + " to " + `$next + "?" + `$note),
         'HANDOFF', 'YesNo', 'Question')
     if (`$answer -ne 'Yes') { return }
+    # quick is typed by the user: a visible PowerShell window runs the interactive command.
+    if (`$next -eq 'quick') {
+        Start-Process -FilePath 'powershell.exe' -WorkingDirectory (Get-Location).Path -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', ('"' + `$handoff + '"'), 'preset', '-Set', 'quick')
+        `$script:depthLast = [datetime]::MinValue
+        return
+    }
     `$out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File `$handoff preset -Set `$next -Yes 2>&1 | Out-String
     if (`$out -match 'preset: blocked') {
         `$reason = (`$out -split "`r?`n" | Where-Object { `$_ -match 'Reason:' }) -join "`n"
         [void][System.Windows.Forms.MessageBox]::Show(`$reason, 'HANDOFF - not changed', 'OK', 'Warning')
     }
     `$script:depthLast = [datetime]::MinValue
+}
+`$depthMenu = New-Object System.Windows.Forms.ContextMenuStrip
+foreach (`$depthChoice in @('standard', 'critical', 'quick')) { [void]`$depthMenu.Items.Add(`$depthChoice) }
+`$depthMenu.Add_ItemClicked({
+    param(`$menuSource, `$menuArgs)
+    `$depthMenu.Close()
+    Set-DepthLevel ([string]`$menuArgs.ClickedItem.Text)
+})
+`$depthButton.Add_Click({
+    if (`$script:depthLevel -eq '' -or `$script:depthForced) { return }
+    foreach (`$depthItem in `$depthMenu.Items) { `$depthItem.Enabled = ([string]`$depthItem.Text -ne `$script:depthLevel) }
+    `$depthMenu.Show(`$depthButton, 0, `$depthButton.Height)
 })
 `$form.Controls.Add(`$depthName); `$form.Controls.Add(`$depthValue); `$form.Controls.Add(`$depthButton)
 `$y += 26
@@ -2744,7 +3625,7 @@ function Read-DepthQuery {
     `$run = Read-Run
     Read-DepthQuery
     if ((`$null -eq `$script:depthQuery) -and -not `$run.Alive -and (((Get-Date) - `$script:depthLast).TotalSeconds -ge 15)) { Start-DepthQuery }
-    `$depthValue.Text = if (`$script:depthLevel -eq '') { '?' } elseif (`$script:depthForced) { 'critical (required)' } else { `$script:depthLevel }
+    `$depthValue.Text = if (`$script:depthLevel -eq '') { '?' } elseif (`$script:depthForced) { 'critical (required)' } elseif (`$script:depthLevel -eq 'quick') { 'quick - no review' } else { `$script:depthLevel }
     if (`$run.Alive) {
         `$elapsed = (Get-Date).ToUniversalTime() - ([datetime]::Parse(`$run.StartedUtc).ToUniversalTime())
         `$runLabel.ForeColor = `$green
@@ -3598,12 +4479,14 @@ function Set-SequenceRowStatus {
 function Invoke-TaskNext {
     $closedStates = @("REVIEW_DONE", "WAITING_FOR_USER")
     $currentIsInitial = ($CurrentTask -eq "Initial setup")
-    if (-not ($closedStates -contains $State) -and -not $currentIsInitial) {
+    # v3.20.2: a quick task is finished when it was committed from IMPLEMENTED.
+    if (-not ($closedStates -contains $State) -and -not $currentIsInitial -and -not (Test-QuickClosed)) {
         Write-Host ""
         Write-Host "task-next: blocked."
         Write-Host "State:       $State / Waiting For: $WaitingFor"
-        Write-Host "Reason:      the current task is not finished. A task is finished at REVIEW_DONE (reviewed) or"
-        Write-Host "             WAITING_FOR_USER (handed to the user). Finish or resolve it before opening the next one."
+        Write-Host "Reason:      the current task is not finished. A task is finished at REVIEW_DONE (reviewed),"
+        Write-Host "             WAITING_FOR_USER (handed to the user), or, for a quick task, at IMPLEMENTED once it is committed."
+        Write-Host "             Finish or resolve it before opening the next one."
         Write-Host "Stop category: Protocol Repair - a correction, not a product decision."
         Write-Host ""
         exit 1
@@ -4564,8 +5447,10 @@ try {
         Set-Content -Path $runnerScript -Value $runnerBody -Encoding utf8 -ErrorAction Stop
         $runnerModel = if ($script:ModelSelection.UsesConcreteModel) { $script:ModelSelection.ClaudeModel } else { "__HANDOFF_INHERIT__" }
         $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $runnerScript, '-PromptFile', $promptFile, '-SystemPromptFile', $sysPromptFile, '-BudgetUsdText', $budgetText, '-ChildPidFile', $childPidFile, '-ModelName', $runnerModel)
+        [void](Initialize-HandoffJobType)
         $proc = Start-Process -FilePath $psHost -ArgumentList $argList -NoNewWindow -PassThru -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
         $processJob = New-HandoffProcessJob -Process $proc
+        Set-TurnContainment -Reason (Get-TurnContainmentFailure -Job $processJob -Process $proc)
         Write-RunMarker -ProcessId $proc.Id -Kind "Claude Code Implementer turn" -Budget $BudgetUsd -Timeout $TimeoutSeconds
     } catch {
         Write-Host "Claude Code turn blocked."
@@ -4578,9 +5463,9 @@ try {
     try { $null = $proc.Handle } catch { }
     $timedOut = $false
     $claudeExit = -1
-    if ($proc.WaitForExit($TimeoutSeconds * 1000)) {
+    if (Wait-TurnExit -Process $proc -Seconds $TimeoutSeconds) {
         $claudeExit = $proc.ExitCode
-        Close-HandoffProcessJob -Job $processJob
+        [void](Stop-TurnProcessJob -Job $processJob)
         $processJob = [IntPtr]::Zero
     } else {
         $timedOut = $true
@@ -4590,7 +5475,7 @@ try {
             $childPidText = if ($null -eq $childPidRaw) { "" } else { $childPidRaw.Trim() }
             if ($childPidText -match '^\d+$') { $childPid = [int]$childPidText }
         }
-        $jobStopped = Stop-HandoffProcessJob -Job $processJob
+        $jobStopped = Stop-TurnProcessJob -Job $processJob
         $processJob = [IntPtr]::Zero
         if (-not $jobStopped) {
             if ($childPid) { Stop-ProcessTree -ProcessId $childPid }
@@ -4772,8 +5657,10 @@ try {
         Set-Content -Path $runnerScript -Value $runnerBody -Encoding utf8 -ErrorAction Stop
         $runnerModel = if ($script:ModelSelection -and $script:ModelSelection.UsesConcreteModel) { $script:ModelSelection.ClaudeModel } else { "__HANDOFF_INHERIT__" }
         $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $runnerScript, '-PromptFile', $promptFile, '-SystemPromptFile', $sysPromptFile, '-BudgetUsdText', $budgetText, '-ModelName', $runnerModel)
+        [void](Initialize-HandoffJobType)
         $proc = Start-Process -FilePath $psHost -ArgumentList $argList -NoNewWindow -PassThru -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
         $processJob = New-HandoffProcessJob -Process $proc
+        Set-TurnContainment -Reason (Get-TurnContainmentFailure -Job $processJob -Process $proc)
         Write-RunMarker -ProcessId $proc.Id -Kind "Claude Code $TurnRole turn (read-only)" -Budget $TurnBudgetUsd -Timeout $TurnTimeoutSeconds
     } catch {
         $result.Error = "Failed to start the bounded Claude Code runner: $_"
@@ -4782,12 +5669,12 @@ try {
     }
 
     try { $null = $proc.Handle } catch { }
-    if ($proc.WaitForExit($TurnTimeoutSeconds * 1000)) {
+    if (Wait-TurnExit -Process $proc -Seconds $TurnTimeoutSeconds) {
         $result.ExitCode = $proc.ExitCode
-        Close-HandoffProcessJob -Job $processJob
+        [void](Stop-TurnProcessJob -Job $processJob)
     } else {
         $result.TimedOut = $true
-        $jobStopped = Stop-HandoffProcessJob -Job $processJob
+        $jobStopped = Stop-TurnProcessJob -Job $processJob
         if (-not $jobStopped) { Stop-ProcessTree -ProcessId $proc.Id }
         try { $proc.WaitForExit(5000) | Out-Null } catch { }
     }
@@ -4958,9 +5845,11 @@ function Invoke-CodexImplementerTurn {
     $timedOut = $false
     $codexExit = -1
     try {
+        [void](Initialize-HandoffJobType)
         $proc = Start-Process -FilePath $cli.Path -ArgumentList $argList -NoNewWindow -PassThru `
             -RedirectStandardInput $promptFile -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
         $processJob = New-HandoffProcessJob -Process $proc
+        Set-TurnContainment -Reason (Get-TurnContainmentFailure -Job $processJob -Process $proc)
         Write-RunMarker -ProcessId $proc.Id -Kind "Codex Implementer turn ($implementerSandbox)" -Budget $BudgetUsd -Timeout $TimeoutSeconds
     } catch {
         Write-Host "Codex Implementer turn blocked."
@@ -4971,12 +5860,12 @@ function Invoke-CodexImplementerTurn {
     }
     try { $null = $proc.Handle } catch { }
 
-    if ($proc.WaitForExit($TimeoutSeconds * 1000)) {
+    if (Wait-TurnExit -Process $proc -Seconds $TimeoutSeconds) {
         $codexExit = $proc.ExitCode
-        Close-HandoffProcessJob -Job $processJob
+        [void](Stop-TurnProcessJob -Job $processJob)
     } else {
         $timedOut = $true
-        $jobStopped = Stop-HandoffProcessJob -Job $processJob
+        $jobStopped = Stop-TurnProcessJob -Job $processJob
         if (-not $jobStopped) { Stop-ProcessTree -ProcessId $proc.Id }
         try { $proc.WaitForExit(5000) | Out-Null } catch { }
     }
@@ -5022,13 +5911,15 @@ function Get-RoleFileHash {
 }
 
 function Assert-RoleFileUnchanged {
-    param([string]$Before, [string]$CommandLabel)
-    $after = Get-RoleFileHash
+    # v3.20.2 (review fix): -After is the hash right after the turn, before Restore-ProtocolSnapshot
+    # put the file back, so the stop still says what the turn did.
+    param([string]$Before, [string]$CommandLabel, [string]$After = "")
+    $after = if ($After -ne "") { $After } else { Get-RoleFileHash }
     if ($after -ceq $Before) { return }
     Write-Host ""
     Write-Host "${CommandLabel}: blocked - the Implementer turn changed .ai/roles/ROLE_ASSIGNMENT.md."
     Write-Host "Reason:      the role binding and Review Independence are the user's decision; an Implementer turn never edits them."
-    Write-Host "Stop category: Protocol Repair - inspect 'git diff -- .ai/roles/ROLE_ASSIGNMENT.md' and restore the file before continuing."
+    Write-Host "Stop category: Protocol Repair - the file was put back as it was before the turn; check 'git diff -- .ai/roles/ROLE_ASSIGNMENT.md' before continuing."
     Write-Host "No review was run and nothing was committed."
     Write-Host ""
     if ($CommandLabel -eq "loop") { Write-LoopLog "stop reason=role-file-changed-by-implementer exit=6" }
@@ -5041,9 +5932,14 @@ function Assert-RoleFileUnchanged {
 function Invoke-ImplementerTurn {
     $implementerTool = Resolve-Actor -Role "Implementer" -Binding $script:Binding
     if (Test-SameToolIdentity -First $implementerTool -Second "Codex") {
-        return Invoke-CodexImplementerTurn
+        $turnExit = Invoke-CodexImplementerTurn
+    } else {
+        $turnExit = Invoke-ClaudeTurn
     }
-    return Invoke-ClaudeTurn
+    # v3.20.2 (review fix): the protocol suite's stand-in for an adapter that fails after the
+    # agent ran, so it can prove the boundary still runs (it is in a finally block).
+    if ($env:HANDOFF_TEST_TURN_THROW -eq "after-agent") { throw "HANDOFF_TEST_TURN_THROW: the adapter failed after the agent ran." }
+    return $turnExit
 }
 
 function Get-AdapterProfile {
@@ -5377,7 +6273,8 @@ if ($RoleRecoveryAllowed -and -not $RoleCheckpoint.Ok) {
 
 $CommitStatus = switch ($State) {
     "REVIEW_DONE" { "ALLOWED - the Reviewer attested technical readiness; the remaining step is your commit authorization. Commit only the files listed under Changed Files." }
-    "IMPLEMENTED" { "ALLOWED - no Reviewer review required. Review the work before committing." }
+    # v3.20.2: IMPLEMENTED is a commit path only for a quick task (status says so on its own line).
+    "IMPLEMENTED" { "Blocked - IMPLEMENTED is committed only on a quick task, after a Verifier PASS; any other task goes to READY_FOR_REVIEW for its review." }
     default       { "Blocked - $State requires action before committing." }
 }
 
@@ -5411,7 +6308,7 @@ $ActionMap = @{
     }
     "IMPLEMENTED"              = @{
         Role   = "User"
-        Action = "Review the work. Commit if satisfied, or ask the Reviewer to review first."
+        Action = "Review the work yourself. A quick task commits after a Verifier PASS (handoff.ps1 verify, then commit-check); any other task goes to READY_FOR_REVIEW for its review first."
         After  = "No handoff update required. Commit only the files listed under Changed Files."
     }
     "READY_FOR_REVIEW"         = @{
@@ -5482,6 +6379,19 @@ function Invoke-UserNext {
         return
     }
 
+    # v3.20.2: a quick task has no Reviewer; the user reviews and commits on the Verifier's PASS.
+    if (Test-QuickCommitState) {
+        Write-Host "Task Preset:  $QuickDisplay"
+        Write-QuickCommitGuidance -Label "Do this next"
+        return
+    }
+    if (Test-QuickClosed) {
+        Write-Host "Do this next: this quick task is committed. Open the next task: .\scripts\handoff.ps1 task-next"
+        Write-Host ""
+        return
+    }
+    if (Write-QuickStateGuidance -PresetState (Get-TaskPresetState) -Label "Do this next") { return }
+
     if ($State -eq "REVIEW_DONE" -and $WaitingFor -eq "User") {
         $userNextBlockCritical = Get-CriticalCommitBlock
         if ($userNextBlockCritical -ne "") { Write-CriticalCommitBlock -Reason $userNextBlockCritical; return }
@@ -5543,6 +6453,8 @@ function Invoke-Work {
     if ($workPreset.Ok -and $workPreset.Effective -eq "critical") {
         Write-Host "              $(Get-CriticalReviewProgressLine -Files @(Get-ReleaseChangedFiles))"
         Write-Host "              A critical task needs two reviews through review-run: code, then security."
+    } elseif ($workPreset.Ok -and $workPreset.Effective -eq "quick") {
+        Write-Host "              Implementer, then the Verifier, then your commit; at most $QuickFileCap changed files."
     }
     Write-BackgroundStatusLine
     Write-PushReminder
@@ -5562,7 +6474,8 @@ function Invoke-Work {
     } elseif ($workUi.Enabled) {
         [void](Start-RolesWindow)
     }
-    if (@("REVIEW_DONE", "WAITING_FOR_USER") -contains $State) {
+    $workQuickClosed = Test-QuickClosed
+    if ((@("REVIEW_DONE", "WAITING_FOR_USER") -contains $State) -or $workQuickClosed) {
         $workPending = @(Get-PendingSequenceTasks)
         if ($workPending.Count -gt 0) {
             Write-Host "Next in the plan: $($workPending[0].Task)"
@@ -5584,6 +6497,18 @@ function Invoke-Work {
         Write-Host ""
         return
     }
+
+    # v3.20.2: a quick task has no Reviewer; the user reviews and commits on the Verifier's PASS.
+    if ($workQuickClosed) {
+        Write-Host "Next action: this quick task is committed. Open the next task: .\scripts\handoff.ps1 task-next"
+        Write-Host ""
+        return
+    }
+    if (Test-QuickCommitState) {
+        Write-QuickCommitGuidance
+        return
+    }
+    if (Write-QuickStateGuidance -PresetState $workPreset) { return }
 
     if ($State -eq "REVIEW_DONE" -and $WaitingFor -eq "User") {
         $workCommitBlockCritical = Get-CriticalCommitBlock
@@ -6348,7 +7273,17 @@ function Invoke-Status {
         Write-Host "              $(Get-CriticalReviewProgressLine -Files @(Get-ReleaseChangedFiles))"
     }
     $statusCriticalBlock = Get-CriticalCommitBlock
-    if ($statusCriticalBlock -ne "") {
+    # v3.20.2: a quick task's commit rests on the Verifier, and on nothing a Reviewer wrote.
+    if (Test-QuickClosed) {
+        Write-Host "Commit:       Done - this quick task is committed. Open the next task: handoff.ps1 task-next"
+    } elseif (Test-QuickCommitState) {
+        $statusQuickBlock = Get-QuickCommitBlock
+        if ($statusQuickBlock -ne "") {
+            Write-Host "Commit:       Blocked - commit-check refuses this quick task until the Verifier passes. $statusQuickBlock"
+        } else {
+            Write-Host "Commit:       ALLOWED - quick: the Verifier passed on these bytes; you are the reviewer. Read the diff, then commit-approved."
+        }
+    } elseif ($statusCriticalBlock -ne "") {
         Write-Host "Commit:       Blocked - commit-check refuses this REVIEW_DONE until the task's level is satisfied. $statusCriticalBlock"
     } elseif ($statusCommitBlock -ne "") {
         Write-Host "Commit:       Blocked - commit-check refuses this single-vendor REVIEW_DONE. $statusCommitBlock"
@@ -6377,12 +7312,111 @@ function Invoke-Status {
     Write-Host ""
 }
 
+# v3.20.2 (review fix): true only for a person at a console: an interactive session, input
+# not redirected, the console host, and no -NonInteractive on the command line. An agent with
+# a real interactive terminal cannot be told apart from the user; that is a documented limit.
+function Test-InteractiveUserShell {
+    if (-not [System.Environment]::UserInteractive) { return $false }
+    try { if ([System.Console]::IsInputRedirected) { return $false } } catch { return $false }
+    if ($Host.Name -ne "ConsoleHost") { return $false }
+    foreach ($arg in [System.Environment]::GetCommandLineArgs()) { if ([string]$arg -match '^[-/]noni') { return $false } }
+    return $true
+}
+
 # --- v3.20.1: preset - show or set the task's depth level ---
 #
 # Without -Set it reads and writes nothing. With -Set it rewrites the Status section through
 # the one builder and nothing else. It refuses a value it does not know, a change while a turn
 # runs, and a lower level while the task touches a sensitive area. The roles window runs this
 # command for its Depth row and holds no rule of its own.
+# v3.20.2 (review fix): the only way an integrity hold is lifted, by the user at a prompt (no
+# -Yes, no redirected input). It restores nothing: the user checks the protocol files and .git
+# and puts them right (git status, git diff, git restore). It refuses while a protocol file
+# cannot be written or AI_HANDOFF.md has no single sound Status section, and then removes every
+# copy of the hold. The record holds only a reason and a time, so it has nothing to apply.
+function Invoke-IntegrityClear {
+    $present = @(Get-IntegrityHoldPaths | Where-Object { Test-Path -LiteralPath $_ })
+    if ($present.Count -eq 0) {
+        Write-Host ""
+        Write-Host "integrity-clear: there is no integrity hold in this project. Nothing to do."
+        Write-Host ""
+        return
+    }
+    if ($Yes) {
+        Write-Host ""
+        Write-Host "integrity-clear: blocked."
+        Write-Host "Reason:      -Yes is not accepted. Only the user lifts an integrity hold, by typing 'clear' at the prompt this command shows."
+        Write-Host "The hold stays."
+        Write-Host ""
+        exit 1
+    }
+    Write-Host ""
+    Write-Host "Integrity hold:"
+    foreach ($path in $present) {
+        $reason = ""
+        try { $reason = [string]((Get-IntegrityHoldPathRaw -Path $path) | ConvertFrom-Json -ErrorAction Stop).reason } catch { $reason = "" }
+        if ([string]::IsNullOrWhiteSpace($reason)) { $reason = "(no readable reason)" }
+        Write-Host "  $path"
+        Write-Host "    $reason"
+    }
+    $gitNow = Get-GitIdentity
+    Write-Host ""
+    Write-Host "Check these yourself before you clear it (git status, git diff; restore from git what is wrong):"
+    foreach ($rel in $ProtocolEvidenceFiles) { if (Test-Path -LiteralPath (Join-Path (Get-Location) $rel)) { Write-Host "  - $rel" } }
+    Write-Host "  - .git is a $($gitNow.Kind) and points to $($gitNow.GitDir)"
+    $problems = [System.Collections.Generic.List[string]]::new()
+    foreach ($rel in $ProtocolEvidenceFiles) {
+        $full = Join-Path (Get-Location) $rel
+        if (-not (Test-Path -LiteralPath $full)) { continue }
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { $problems.Add("$rel is not a file; remove it or restore it from git"); continue }
+        try {
+            $stream = [System.IO.File]::Open($full, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
+            $stream.Dispose()
+        } catch { $problems.Add("$rel cannot be read and written ($($_.Exception.Message)); fix its read-only flag or access list, for example: icacls `"$rel`" /reset") }
+    }
+    if (-not (Test-Path -LiteralPath $HandoffFile -PathType Leaf)) {
+        $problems.Add("AI_HANDOFF.md is missing; restore it")
+    } else {
+        $doc = @(Get-Content -Encoding UTF8 -LiteralPath $HandoffFile)
+        $statusHeadings = @($doc | Where-Object { ([string]$_).TrimEnd() -ieq "## Status" }).Count
+        $structure = Get-HandoffStructureError -FromLines $doc
+        $docState = Read-HandoffState -Lines $doc
+        if ($statusHeadings -ne 1) { $problems.Add("AI_HANDOFF.md has $statusHeadings '## Status' sections; it needs exactly one") }
+        elseif ($structure -ne "") { $problems.Add($structure) }
+        else {
+            $statusLines = @(Get-SectionLines -Lines $doc -Heading "Status")
+            $stateLines = @($statusLines | Where-Object { $_ -match '^- State:' }).Count
+            $waitingLines = @($statusLines | Where-Object { $_ -match '^- Waiting For:' }).Count
+            if ($stateLines -ne 1 -or $waitingLines -ne 1) { $problems.Add("the Status section of AI_HANDOFF.md has $stateLines '- State:' and $waitingLines '- Waiting For:' lines; it needs exactly one of each") }
+            elseif (-not $ActionMap.ContainsKey([string]$docState.State)) { $problems.Add("the Status section of AI_HANDOFF.md says 'State: $($docState.State)', which is not a state of this protocol") }
+            elseif (@("Master", "Implementer", "Reviewer", "User", "Codex", "Claude Code") -notcontains [string]$docState.WaitingFor) { $problems.Add("the Status section of AI_HANDOFF.md says 'Waiting For: $($docState.WaitingFor)', which is not Master, Implementer, Reviewer or User") }
+        }
+    }
+    if (-not (Test-InteractiveUserShell)) { $problems.Add("this shell is not interactive (its input is redirected, or the host runs without a console prompt), and that is how an agent runs a command. Run it in your own terminal.") }
+    if ($problems.Count -gt 0) {
+        Write-Host ""
+        Write-Host "integrity-clear: blocked. The hold stays."
+        foreach ($problem in $problems) { Write-Host "Reason:      $problem" }
+        Write-Host ""
+        exit 1
+    }
+    Write-Host ""
+    $confirm = Read-Host 'Type "clear" if you have checked these files and want the hold lifted, or press Enter to cancel'
+    if ($null -eq $confirm -or $confirm.Trim() -cne "clear") {
+        Write-Host "Cancelled. The hold stays."
+        exit 2
+    }
+    $notRemoved = @()
+    foreach ($path in $present) { try { Set-ProtocolFileBytes -Path $path -Bytes $null } catch { $notRemoved += "${path}: $($_.Exception.Message)" } }
+    if ($notRemoved.Count -gt 0) {
+        Write-Host "integrity-clear: the hold could not be removed from: $([string]::Join('; ', $notRemoved))"
+        exit 1
+    }
+    Write-Host "integrity-clear: the integrity hold is lifted (every copy removed). Nothing was restored: the files are as you left them."
+    Write-Host "No turn was started and no git action was run."
+    Write-Host ""
+}
+
 function Invoke-Preset {
     $presetState = Get-TaskPresetState
     if (-not $ScriptBoundParameters.ContainsKey('Set')) {
@@ -6393,12 +7427,24 @@ function Invoke-Preset {
             Write-Host "  Required:    critical, because the task touches: $([string]::Join(', ', $presetState.Reasons))"
             Write-Host "               It cannot be lowered while that is so."
         }
+        if ($presetState.HoldText -ne "") {
+            Write-Host "  Quick hold:  $($presetState.HoldText)."
+            Write-Host "               Reinstall the dependencies yourself (npm ci), check the change, then: .\scripts\handoff.ps1 preset -Set quick"
+        }
         if ($presetState.Ok -and $presetState.Effective -eq "critical") {
             Write-Host "  Reviews:     $(Get-CriticalReviewProgressLine -Files @(Get-ReleaseChangedFiles))"
             Write-Host "  Rule:        two reviews through review-run and review-apply: the code review, then a security"
             Write-Host "               review. A review taken by hand does not count. Commit and release need both."
+        } elseif ($presetState.Ok -and $presetState.Effective -eq "quick") {
+            Write-Host "  Rule:        no independent review. The Implementer, then the Verifier, then you: read the diff"
+            Write-Host "               and commit with your token. The commit needs a Verifier PASS for these bytes and"
+            Write-Host "               at most $QuickFileCap changed files (now $($presetState.FileCount)). For a review: .\scripts\handoff.ps1 preset -Set standard"
         } elseif ($presetState.Ok) {
+            if ($presetState.QuickOverCap) {
+                Write-Host "  Quick:       declared, but the task has $($presetState.FileCount) changed files and quick allows $QuickFileCap; it needs a normal review."
+            }
             Write-Host "  Rule:        one review, as always. Raise it with: .\scripts\handoff.ps1 preset -Set critical"
+            Write-Host "               A small task (at most $QuickFileCap files, no sensitive area) can skip it: preset -Set quick"
         }
         Write-Host ""
         if (-not $presetState.Ok) { exit 1 }
@@ -6408,7 +7454,7 @@ function Invoke-Preset {
     if ($TaskPresetValues -notcontains $wanted) {
         Write-Host ""
         Write-Host "preset: blocked."
-        Write-Host "Reason:      -Set must be standard or critical (got: '$Set')."
+        Write-Host "Reason:      -Set must be standard, critical or quick (got: '$Set')."
         Write-Host "Nothing was changed."
         Write-Host ""
         exit 1
@@ -6429,7 +7475,48 @@ function Invoke-Preset {
         Write-Host ""
         exit 1
     }
-    if ($presetState.Ok -and $presetState.DeclaredValue -eq $wanted -and ($presetState.Declared -or $wanted -eq "standard")) {
+    # v3.20.2: quick never applies to a sensitive task, whoever asks.
+    if ($wanted -eq "quick" -and $presetState.Required) {
+        Write-Host ""
+        Write-Host "preset: blocked."
+        Write-Host "Reason:      this task touches $([string]::Join(', ', $presetState.Reasons)). A task that touches a sensitive area is critical; quick never applies to it."
+        Write-Host "Nothing was changed."
+        Write-Host ""
+        exit 1
+    }
+    # v3.20.2 (review fix): quick is the user's action, typed at a prompt. -Yes is refused for
+    # it, and so is a shell whose input is redirected or whose host is not interactive: that is
+    # how an agent runs a command. Raising to standard or critical keeps -Yes.
+    if ($wanted -eq "quick") {
+        $quickRefusal = ""
+        if ($Yes) {
+            $quickRefusal = "-Yes is not accepted for quick. Only the user sets quick, by typing 'quick' at the prompt this command shows."
+        } elseif (-not (Test-InteractiveUserShell)) {
+            $quickRefusal = "this shell is not interactive (its input is redirected, or the host runs without a console prompt), and that is how an agent runs a command. Only the user sets quick, in their own terminal or from the roles window."
+        }
+        if ($quickRefusal -ne "") {
+            Write-Host ""
+            Write-Host "preset: blocked."
+            Write-Host "Reason:      $quickRefusal"
+            Write-Host "Nothing was changed."
+            Write-Host ""
+            exit 1
+        }
+    }
+    # v3.20.2: the two states quick moves between. A quick task the Implementer left at
+    # READY_FOR_REVIEW has no Reviewer to wait for, so setting quick (again) moves it to
+    # IMPLEMENTED / Waiting For: User; a quick task at IMPLEMENTED that the user sends to a
+    # review moves to READY_FOR_REVIEW / Waiting For: Reviewer. Nothing else moves.
+    $newState = $State
+    $newWaitingFor = $WaitingFor
+    if ($wanted -eq "quick" -and $State -eq "READY_FOR_REVIEW" -and $WaitingFor -eq "Reviewer" -and $presetState.FileCount -le $QuickFileCap) {
+        $newState = "IMPLEMENTED"; $newWaitingFor = "User"
+    } elseif ($wanted -ne "quick" -and $presetState.QuickDeclared -and $State -eq "IMPLEMENTED" -and $WaitingFor -eq "User") {
+        $newState = "READY_FOR_REVIEW"; $newWaitingFor = "Reviewer"
+    }
+    $moves = ($newState -ne $State)
+    $clearsHold = ($wanted -eq "quick" -and $presetState.HoldText -ne "")
+    if (-not $moves -and -not $clearsHold -and $presetState.Ok -and $presetState.DeclaredValue -eq $wanted -and ($presetState.Declared -or $wanted -eq "standard")) {
         Write-Host ""
         Write-Host "preset: the task is already $wanted$(if (-not $presetState.Declared) { ' (no line means standard)' }). Nothing to change."
         Write-Host ""
@@ -6445,11 +7532,30 @@ function Invoke-Preset {
         if ($State -eq "REVIEW_DONE") {
             Write-Host "               This task is at REVIEW_DONE; commit-check will refuse it until both passes are done."
         }
+    } elseif ($wanted -eq "quick") {
+        Write-Host "  Means:       $QuickDisplay"
+        Write-Host "               The Implementer, then the Verifier, then your commit; no Reviewer runs."
+        if ($presetState.FileCount -gt $QuickFileCap) {
+            Write-Host "               This task has $($presetState.FileCount) changed files and quick allows $QuickFileCap, so it stays standard until it has fewer."
+        }
+        if ($clearsHold) {
+            Write-Host "  Hold:        $($presetState.HoldText)."
+            Write-Host "               Setting quick clears it. Reinstall the dependencies first (npm ci) if you have not."
+        }
     }
-    Write-Host "  Changes:     the Task Preset line in the Status section of AI_HANDOFF.md."
+    if ($moves) {
+        Write-Host "  State:       $State / Waiting For: $WaitingFor -> $newState / Waiting For: $newWaitingFor"
+    }
+    Write-Host "  Changes:     the Task Preset line$(if ($clearsHold) { ' and the Quick Hold line' }) in the Status section of AI_HANDOFF.md."
     Write-Host "  Never:       no git, deploy, database or secret action; no turn is started."
     Write-Host ""
-    if ($Yes) {
+    if ($wanted -eq "quick") {
+        $confirm = Read-Host 'quick means no independent review: you are the reviewer. Type "quick" to set it, or press Enter to cancel'
+        if ($null -eq $confirm -or $confirm.Trim() -cne "quick") {
+            Write-Host "Cancelled."
+            exit 2
+        }
+    } elseif ($Yes) {
         Write-Host "Confirmation: -Yes supplied; applying without an interactive prompt."
     } else {
         $confirm = Read-Host 'Type "yes" to change the level, or press Enter to cancel'
@@ -6460,7 +7566,7 @@ function Invoke-Preset {
     }
     $cur = @(Get-Content -Encoding UTF8 -Path $HandoffFile)
     $date = (Get-Date).ToString("yyyy-MM-dd")
-    $statusBody = New-HandoffStatusBody -StateValue $State -WaitingForValue $WaitingFor -UpdatedBy "User (handoff.ps1 preset)" -UpdatedAt $date -Task $CurrentTask -ProfileValue $HandoffModelProfile -FromLines $cur -TaskPreset $wanted
+    $statusBody = New-HandoffStatusBody -StateValue $newState -WaitingForValue $newWaitingFor -UpdatedBy "User (handoff.ps1 preset)" -UpdatedAt $date -Task $CurrentTask -ProfileValue $HandoffModelProfile -FromLines $cur -TaskPreset $wanted -ClearQuickHold:$clearsHold
     $result = Set-HandoffSectionBody -Lines $cur -Heading "Status" -NewBody $statusBody
     if (-not $result.Ok) {
         Write-Host "preset: blocked. AI_HANDOFF.md has no '## Status' section to rewrite. Nothing was changed."
@@ -6468,9 +7574,17 @@ function Invoke-Preset {
     }
     Set-Content -Path $HandoffFile -Value ($result.Lines -join "`n") -Encoding utf8 -ErrorAction Stop
     $script:Lines = @(Get-Content -Encoding UTF8 -Path $HandoffFile)
+    $script:State = $newState
+    $script:WaitingFor = $newWaitingFor
     $after = Get-TaskPresetState
     Write-Host "preset: applied."
     Write-Host "Task Preset: $($after.Display)"
+    if ($moves) { Write-Host "State:       $newState / Waiting For: $newWaitingFor" }
+    if ($after.Ok -and $after.Effective -eq "quick" -and $newState -eq "IMPLEMENTED") {
+        Write-Host "Next:        .\scripts\handoff.ps1 verify, read the diff, then .\scripts\handoff.ps1 commit-check"
+    } elseif ($moves -and $newState -eq "READY_FOR_REVIEW") {
+        Write-Host "Next:        .\scripts\handoff.ps1 review-run"
+    }
     Write-Host "No turn was started and no git action was run."
     Write-Host ""
 }
@@ -6575,6 +7689,16 @@ function Invoke-Next {
     # written in this window will not count. Same lines in handoff.sh and next-step.
     if (-not $isMismatch -and $role -eq "Reviewer" -and (Test-SingleVendorReview -Reviewer $Binding.Reviewer -Implementer $Binding.Implementer)) {
         foreach ($independenceLine in (Get-NextTurnIndependenceLines -Tool $Binding.Reviewer)) { $ntLines.Add($independenceLine) }
+    }
+    # v3.20.2: an implementation turn on a quick task says so, and where the turn ends.
+    if (-not $isMismatch -and $State -eq "READY_FOR_IMPLEMENTATION") {
+        $ntPreset = Get-TaskPresetState
+        if ($ntPreset.Ok -and $ntPreset.Effective -eq "quick") {
+            $ntLines.Add("")
+            $ntLines.Add("## Task Preset")
+            $ntLines.Add("Task Preset: $QuickDisplay")
+            $ntLines.Add("No Reviewer takes this task. When you finish, set State: IMPLEMENTED and Waiting For: User (not READY_FOR_REVIEW). The Verifier then runs, and the user reads the diff and commits. Keep the change to at most $QuickFileCap files, outside secrets, database, auth and payments; more makes it a standard task.")
+        }
     }
 
     # v3.10.0: name the model this turn should run on. A person driving a window cannot see
@@ -6701,7 +7825,9 @@ function Invoke-Start {
         $safeToOpenNewTask = (
             ($State -eq "WAITING_FOR_USER" -and $WaitingFor -eq "User" -and $CurrentTask -eq "Initial setup") -or
             ($State -eq "REVIEW_DONE" -and $WaitingFor -eq "User") -or
-            ($State -eq "BLOCKED" -and $WaitingFor -eq "User")
+            ($State -eq "BLOCKED" -and $WaitingFor -eq "User") -or
+            # v3.20.2: a quick task committed from IMPLEMENTED is finished too.
+            (Test-QuickClosed)
         )
         if ($safeToOpenNewTask) {
             $tree = Get-WorkingTreeState
@@ -7068,6 +8194,59 @@ function Get-HeadCommitFiles {
     }
 }
 
+# v3.20.2 (review fix): HEAD's whole change set against its parent, with rename and copy
+# detection, and the SOURCE of every rename or copy as well as its destination. Get-HeadCommitFiles
+# names destinations only, so a move out of auth/ committed by hand released as a quick task.
+# Root is true when HEAD has no parent; Ok is false then, and whenever git cannot answer.
+function Get-HeadChangeSet {
+    $result = @{ Ok = $false; Root = $false; Paths = @(); RenameSources = @() }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $null = & git rev-parse --verify -q "HEAD^" 2>$null
+        $hasParent = ($LASTEXITCODE -eq 0)
+    } catch { $hasParent = $false } finally { $ErrorActionPreference = $prevEap }
+    if (-not $hasParent) { $result.Root = $true; return $result }
+    $paths = [System.Collections.Generic.List[string]]::new()
+    $renameSources = [System.Collections.Generic.List[string]]::new()
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = "git"
+        $psi.Arguments = "-c core.quotepath=false diff --name-status -z -M -C --find-copies-harder HEAD^ HEAD"
+        $psi.WorkingDirectory = (Get-Location).Path
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        $psi.StandardErrorEncoding = New-Object System.Text.UTF8Encoding($false)
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $stdout = $proc.StandardOutput.ReadToEnd()
+        $null = $errTask.GetAwaiter().GetResult()
+        $proc.WaitForExit()
+        if ($proc.ExitCode -ne 0) { return $result }
+        $fields = @($stdout -split "`0")
+        $i = 0
+        while ($i -lt $fields.Count) {
+            $code = $fields[$i]; $i++
+            if ([string]::IsNullOrEmpty($code)) { continue }
+            $count = if ($code.StartsWith("R") -or $code.StartsWith("C")) { 2 } else { 1 }
+            for ($k = 0; $k -lt $count -and $i -lt $fields.Count; $k++) {
+                $entry = $fields[$i]; $i++
+                if (-not [string]::IsNullOrEmpty($entry) -and -not ($LocalHandoffFiles -contains $entry)) {
+                    $paths.Add($entry)
+                    if ($k -eq 0 -and $code.StartsWith("R")) { $renameSources.Add($entry) }
+                }
+            }
+        }
+    } catch { return $result }
+    $result.Ok = $true
+    $result.Paths = @(Get-UniqueOrdinalPaths -Paths $paths.ToArray())
+    $result.RenameSources = @(Get-UniqueOrdinalPaths -Paths $renameSources.ToArray())
+    return $result
+}
+
 # --- Packaging gate (v3.4.1, G4) ---
 #
 # The release artifacts live in dist/, which is gitignored. Every guard that
@@ -7120,7 +8299,7 @@ function Test-ReleasePackage {
 }
 
 function Get-ReleasePlan {
-    param([string]$RequestedVersion)
+    param([string]$RequestedVersion, [switch]$FreshVerify)
 
     $releaseFiles = Get-ReleaseChangedFiles
     $gitState = Get-GitChangedFilesForRelease
@@ -7128,6 +8307,11 @@ function Get-ReleasePlan {
 
     $ok = $true
     $errors = [System.Collections.Generic.List[string]]::new()
+    $structureError = Get-HandoffStructureError
+    if ($structureError -ne "") { $ok = $false; $errors.Add($structureError) }
+    # v3.20.2 (review fix): an integrity hold refuses at every level.
+    $integrityError = Get-IntegrityHoldError
+    if ($integrityError -ne "") { $ok = $false; $errors.Add($integrityError) }
     if ([string]::IsNullOrWhiteSpace($RequestedVersion)) {
         $ok = $false
         $errors.Add("Missing -Version, for example -Version v0.19.1.")
@@ -7135,15 +8319,39 @@ function Get-ReleasePlan {
         $ok = $false
         $errors.Add("Version must look like v0.19.1.")
     }
-    if ($State -ne "REVIEW_DONE" -or $WaitingFor -ne "User") {
+    # v3.20.2: the level first, because a quick task has another state rule and no Reviewer.
+    # v3.20.2 (review fix): with a clean tree the release is HEAD's commit, so HEAD's whole
+    # change set counts, rename and copy sources included; a root commit is never quick.
+    $headSet = $null
+    $headExtra = @()
+    $quickBlocked = ""
+    if ($gitState.Ok -and $gitState.Files.Count -eq 0) {
+        $headSet = Get-HeadChangeSet
+        if ($headSet.Ok) { $headExtra = @($headSet.Paths) }
+        elseif ($headSet.Root) { $quickBlocked = "HEAD is a root commit, so its change set cannot be read" }
+        else { $quickBlocked = "HEAD's change set could not be read" }
+    }
+    $presetState = Get-TaskPresetState -GitFiles $(if ($gitState.Ok) { @($gitState.Files) } else { @() }) -ExtraPaths $headExtra -QuickBlocked $quickBlocked
+    $critical = ($presetState.Ok -and $presetState.Effective -eq "critical")
+    $quick = ($presetState.Ok -and $presetState.Effective -eq "quick")
+    if ($quick) {
+        if (-not ((@("IMPLEMENTED", "REVIEW_DONE") -contains $State) -and $WaitingFor -eq "User")) {
+            $ok = $false
+            $errors.Add("A quick task is released from State: IMPLEMENTED and Waiting For: User, after the Implementer and the Verifier.")
+        }
+    } elseif ($State -ne "REVIEW_DONE" -or $WaitingFor -ne "User") {
         $ok = $false
         $errors.Add("AI_HANDOFF.md must be State: REVIEW_DONE and Waiting For: User before release execution.")
+        if ($State -eq "IMPLEMENTED" -and $presetState.Ok) {
+            $errors.Add("IMPLEMENTED is released only on a quick task, and this task is $($presetState.Display). Set State: READY_FOR_REVIEW / Waiting For: Reviewer and run review-run.")
+        }
     }
+    if ($presetState.QuickHeld) { $ok = $false; $errors.Add((Get-QuickHoldError -PresetState $presetState)) }
     if ($taskActors.ImplementerCount -ne 1) {
         $ok = $false
         $errors.Add("AI_HANDOFF.md must include exactly one Task Actors Implementer for release audit.")
     }
-    if ($taskActors.ReviewerCount -ne 1) {
+    if (-not $quick -and $taskActors.ReviewerCount -ne 1) {
         $ok = $false
         $errors.Add("AI_HANDOFF.md must include exactly one Task Actors Reviewer for release audit.")
     }
@@ -7151,16 +8359,14 @@ function Get-ReleasePlan {
     # are the same tool and must not pass this gate as two different reviewers.
     # v3.17.0: under fresh-context the same tool may hold both roles, and then the verdict
     # must be the harness's own: see Test-HarnessReviewEvidence.
-    $singleVendor = Test-SingleVendorTask -TaskActors $taskActors
-    if ((Test-SameToolIdentity -First $taskActors.Reviewer -Second $taskActors.Implementer) -and -not (Test-FreshContextReview)) {
+    $singleVendor = (-not $quick) -and (Test-SingleVendorTask -TaskActors $taskActors)
+    if (-not $quick -and (Test-SameToolIdentity -First $taskActors.Reviewer -Second $taskActors.Implementer) -and -not (Test-FreshContextReview)) {
         $ok = $false
         $errors.Add("Release audit invariant violation: actual Reviewer must not equal actual Implementer.")
     }
     # v3.20.1: the level. A broken declaration refuses; a critical task needs both review
     # passes from the harness, approved and applied for the bytes on disk, under either
     # review rule. For a single-vendor critical task that check covers the code pass too.
-    $presetState = Get-TaskPresetState -GitFiles $(if ($gitState.Ok) { @($gitState.Files) } else { @() })
-    $critical = ($presetState.Ok -and $presetState.Effective -eq "critical")
     if (-not $presetState.Ok) {
         $ok = $false
         $errors.Add($presetState.Error)
@@ -7171,16 +8377,29 @@ function Get-ReleasePlan {
             $errors.Add($actorError)
         }
         if (-not $critical) {
-        foreach ($evidenceError in (Test-HarnessReviewEvidence -Files @($releaseFiles) -RequireApproved -RequireApplied)) {
+        # v3.20.2 (review fix): from a clean tree the record's rename sources come from HEAD.
+        $singleVendorFiles = @($releaseFiles)
+        if ($null -ne $headSet -and $headSet.Ok) { $singleVendorFiles = @(Get-UniqueOrdinalPaths -Paths (@($releaseFiles) + @($headSet.RenameSources))) }
+        foreach ($evidenceError in (Test-HarnessReviewEvidence -Files @($singleVendorFiles) -RequireApproved -RequireApplied)) {
             $ok = $false
             $errors.Add($evidenceError)
         }
         }
     }
+    # v3.20.2 (review fix): with a clean tree the release is HEAD's commit; the review records
+    # bound the sources of its renames, so they are part of the set checked against the records.
+    $evidenceFiles = @($releaseFiles)
+    if ($null -ne $headSet -and $headSet.Ok) { $evidenceFiles = @(Get-UniqueOrdinalPaths -Paths (@($releaseFiles) + @($headSet.RenameSources))) }
     if ($critical) {
-        foreach ($criticalError in (Get-CriticalReviewErrors -Files @($releaseFiles))) {
+        foreach ($criticalError in (Get-CriticalReviewErrors -Files @($evidenceFiles))) {
             $ok = $false
             $errors.Add($criticalError)
+        }
+    }
+    if (-not $quick -and -not $critical -and -not $singleVendor -and $presetState.Ok -and $State -eq "REVIEW_DONE") {
+        foreach ($staleError in (Get-StandardReviewRecordErrors -Files @($evidenceFiles))) {
+            $ok = $false
+            $errors.Add($staleError)
         }
     }
     if (-not $gitState.Ok) {
@@ -7215,6 +8434,15 @@ function Get-ReleasePlan {
         $ok = $false
         $errors.Add("AI_HANDOFF.md Changed Files does not exactly match git status after excluding local coordination files. Paths must be spelled exactly as Git reports them: repository-relative, forward slashes, no quoting and no leading ./" + $(if (Test-FileSetDiffersOnlyByCase -Expected $releaseFiles -Actual $gitState.Files) { " The two lists differ only in letter case. Paths are compared exactly, because on a case-sensitive filesystem they are different files." } else { "" }))
     }
+    # v3.20.2: a quick task's release rests on the Verifier, as its commit does. From HEAD the
+    # record must name the commit before it and the files it committed.
+    if ($quick -and -not $FreshVerify) {
+        $quickReleaseErrors = if ($releaseFromHead) { Get-QuickVerifierErrors -FromHead -Files @($headSet.Paths) } else { Get-QuickVerifierErrors }
+        foreach ($quickError in $quickReleaseErrors) {
+            $ok = $false
+            $errors.Add($quickError)
+        }
+    }
     $package = $null
     if (-not [string]::IsNullOrWhiteSpace($RequestedVersion)) {
         & git rev-parse -q --verify "refs/tags/$RequestedVersion" *> $null
@@ -7246,25 +8474,48 @@ function Get-ReleasePlan {
         SingleVendor = $singleVendor
         Preset = $presetState
         Critical = $critical
+        Quick = $quick
     }
 }
 
 function Get-CommitPlan {
+    # -FreshVerify: commit-approved runs the Verifier itself (v3.20.2 review fix), so the
+    # stored record is not what it rests on.
+    param([switch]$FreshVerify)
     $commitFiles = Get-ReleaseChangedFiles
     $gitState = Get-GitChangedFilesForRelease
     $taskActors = Get-TaskActors
 
     $ok = $true
     $errors = [System.Collections.Generic.List[string]]::new()
-    if ($State -ne "REVIEW_DONE" -or $WaitingFor -ne "User") {
+    $structureError = Get-HandoffStructureError
+    if ($structureError -ne "") { $ok = $false; $errors.Add($structureError) }
+    # v3.20.2 (review fix): an integrity hold refuses at every level.
+    $integrityError = Get-IntegrityHoldError
+    if ($integrityError -ne "") { $ok = $false; $errors.Add($integrityError) }
+    # v3.20.2: the level first, because a quick task has another state rule and no Reviewer.
+    $presetState = Get-TaskPresetState -GitFiles $(if ($gitState.Ok) { @($gitState.Files) } else { @() })
+    $critical = ($presetState.Ok -and $presetState.Effective -eq "critical")
+    $quick = ($presetState.Ok -and $presetState.Effective -eq "quick")
+    if ($quick) {
+        if (-not ((@("IMPLEMENTED", "REVIEW_DONE") -contains $State) -and $WaitingFor -eq "User")) {
+            $ok = $false
+            $errors.Add("A quick task is committed from State: IMPLEMENTED and Waiting For: User, after the Implementer and the Verifier.")
+        }
+    } elseif ($State -ne "REVIEW_DONE" -or $WaitingFor -ne "User") {
         $ok = $false
         $errors.Add("AI_HANDOFF.md must be State: REVIEW_DONE and Waiting For: User before approved commit.")
+        if ($State -eq "IMPLEMENTED" -and $presetState.Ok) {
+            $errors.Add("IMPLEMENTED is committed only on a quick task, and this task is $($presetState.Display). Set State: READY_FOR_REVIEW / Waiting For: Reviewer and run review-run.")
+        }
     }
+    if ($presetState.QuickHeld) { $ok = $false; $errors.Add((Get-QuickHoldError -PresetState $presetState)) }
     if ($taskActors.ImplementerCount -ne 1) {
         $ok = $false
         $errors.Add("AI_HANDOFF.md must include exactly one Task Actors Implementer for commit audit.")
     }
-    if ($taskActors.ReviewerCount -ne 1) {
+    # v3.20.2: a quick task has no Reviewer, so nothing about one is audited.
+    if (-not $quick -and $taskActors.ReviewerCount -ne 1) {
         $ok = $false
         $errors.Add("AI_HANDOFF.md must include exactly one Task Actors Reviewer for commit audit.")
     }
@@ -7272,16 +8523,14 @@ function Get-CommitPlan {
     # are the same tool and must not pass this gate as two different reviewers.
     # v3.17.0: a single-vendor review counts only when the harness produced the verdict. A
     # REVIEW_DONE set in a chat window cannot show that the Reviewer had a clean context.
-    $singleVendor = Test-SingleVendorTask -TaskActors $taskActors
-    if ((Test-SameToolIdentity -First $taskActors.Reviewer -Second $taskActors.Implementer) -and -not (Test-FreshContextReview)) {
+    $singleVendor = (-not $quick) -and (Test-SingleVendorTask -TaskActors $taskActors)
+    if (-not $quick -and (Test-SameToolIdentity -First $taskActors.Reviewer -Second $taskActors.Implementer) -and -not (Test-FreshContextReview)) {
         $ok = $false
         $errors.Add("Commit audit invariant violation: actual Reviewer must not equal actual Implementer.")
     }
     # v3.20.1: the level. A broken declaration refuses; a critical task needs both review
     # passes from the harness, approved and applied for the bytes on disk, under either
     # review rule. For a single-vendor critical task that check covers the code pass too.
-    $presetState = Get-TaskPresetState -GitFiles $(if ($gitState.Ok) { @($gitState.Files) } else { @() })
-    $critical = ($presetState.Ok -and $presetState.Effective -eq "critical")
     if (-not $presetState.Ok) {
         $ok = $false
         $errors.Add($presetState.Error)
@@ -7302,6 +8551,20 @@ function Get-CommitPlan {
         foreach ($criticalError in (Get-CriticalReviewErrors -Files @($commitFiles))) {
             $ok = $false
             $errors.Add($criticalError)
+        }
+    }
+    # v3.20.2 (review fix): a standard review that left a harness record must still match the bytes.
+    if (-not $quick -and -not $critical -and -not $singleVendor -and $presetState.Ok -and $State -eq "REVIEW_DONE") {
+        foreach ($staleError in (Get-StandardReviewRecordErrors -Files @($commitFiles))) {
+            $ok = $false
+            $errors.Add($staleError)
+        }
+    }
+    # v3.20.2: a quick task's evidence is the Verifier's PASS for exactly these bytes.
+    if ($quick -and -not $FreshVerify) {
+        foreach ($quickError in (Get-QuickVerifierErrors)) {
+            $ok = $false
+            $errors.Add($quickError)
         }
     }
     if (-not $gitState.Ok) {
@@ -7330,6 +8593,7 @@ function Get-CommitPlan {
         SingleVendor = $singleVendor
         Preset = $presetState
         Critical = $critical
+        Quick = $quick
     }
 }
 
@@ -7352,7 +8616,12 @@ function Show-CommitPlan {
     # v3.20.1: the level, and for a critical task where its two review passes stand.
     Write-Host "Task Preset:                $($Plan.Preset.Display)"
     if ($Plan.Critical) { Write-Host "Critical review:            $(Get-CriticalReviewProgressLine -Files @($Plan.CommitFiles))" }
+    if ($Plan.Quick) {
+        Write-Host "Quick commit:               no Reviewer; needs a Verifier PASS for these bytes, at most $QuickFileCap files ($($Plan.Preset.FileCount)) and your token."
+        Write-Host "                            commit-approved runs the checks again before it commits, and commits only on that PASS."
+    }
     # v3.20.0: shown, never decided on. The plan's Ok and every exit code stay as they were.
+    # v3.20.2: for a quick task the commit plan decides on it (Get-QuickVerifierErrors).
     Write-VerifierStatusLine
     Write-Host ""
 
@@ -7400,7 +8669,7 @@ function Invoke-CommitApproved {
         exit 1
     }
 
-    $plan = Get-CommitPlan
+    $plan = Get-CommitPlan -FreshVerify
     Show-CommitPlan -CommitMessage $Message -Plan $plan
     if (-not $plan.Ok) {
         Write-Host "commit-approved: blocked."
@@ -7408,6 +8677,18 @@ function Invoke-CommitApproved {
         Write-Host "No git mutations were run."
         Write-Host ""
         exit 1
+    }
+    # v3.20.2 (review fix): a quick commit rests on checks run now, not on a stored record.
+    if ($plan.Quick) {
+        $quickFresh = Invoke-QuickFreshVerification -CommandLabel "commit-approved"
+        if (-not $quickFresh.Ok) {
+            Write-Host ""
+            Write-Host "commit-approved: blocked."
+            Write-Host "Reason: $($quickFresh.Reason)"
+            Write-Host "No git mutations were run."
+            Write-Host ""
+            exit 1
+        }
     }
 
     Write-Host ""
@@ -7452,6 +8733,7 @@ function Show-ReleasePlan {
     # v3.20.1: the level, and for a critical task where its two review passes stand.
     Write-Host "Task Preset:                $($Plan.Preset.Display)"
     if ($Plan.Critical) { Write-Host "Critical review:            $(Get-CriticalReviewProgressLine -Files @($Plan.ReleaseFiles))" }
+    if ($Plan.Quick) { Write-Host "Quick release:              no Reviewer; release runs the checks again before any git action and goes on only on that PASS." }
     Write-Host ""
 
     Write-Host "Files from AI_HANDOFF.md Changed Files (local coordination files excluded):"
@@ -7533,7 +8815,7 @@ function Invoke-Release {
         exit 1
     }
 
-    $plan = Get-ReleasePlan -RequestedVersion $Version
+    $plan = Get-ReleasePlan -RequestedVersion $Version -FreshVerify
     Show-ReleasePlan -RequestedVersion $Version -CommitMessage $Message -Plan $plan
     if (-not $plan.Ok) {
         Write-Host "release: blocked."
@@ -7551,6 +8833,18 @@ function Invoke-Release {
         Write-Host "No git mutations were run after the failed check."
         Write-Host ""
         exit 1
+    }
+    # v3.20.2 (review fix): a quick release rests on checks run now, on what is released.
+    if ($plan.Quick) {
+        $quickFresh = Invoke-QuickFreshVerification -CommandLabel "release"
+        if (-not $quickFresh.Ok) {
+            Write-Host ""
+            Write-Host "release: blocked."
+            Write-Host "Reason: $($quickFresh.Reason)"
+            Write-Host "No git mutations were run."
+            Write-Host ""
+            exit 1
+        }
     }
 
     Write-Host ""
@@ -8020,6 +9314,8 @@ function Get-ReviewPlan {
     $boundReviewer = Resolve-Actor -Role "Reviewer" -Binding $Binding
     $boundImplementer = Resolve-Actor -Role "Implementer" -Binding $Binding
 
+    $structureError = Get-HandoffStructureError
+    if ($structureError -ne "") { $ok = $false; $errors.Add($structureError) }
     # The approved scope requires eligibility only at Waiting For: Reviewer (the role
     # name), so match it exactly rather than also accepting the bound tool name.
     if ($State -ne "READY_FOR_REVIEW" -or $WaitingFor -ne "Reviewer") {
@@ -8087,6 +9383,12 @@ function Get-ReviewPlan {
         $errors.Add($presetState.Error)
     }
     $critical = ($presetState.Ok -and $presetState.Effective -eq "critical")
+    # v3.20.2: a quick task has no Reviewer turn at all: review-check, review-run and
+    # review-apply refuse it before any Reviewer runs, and say how to get one.
+    if ($presetState.Ok -and $presetState.Effective -eq "quick") {
+        $ok = $false
+        $errors.Add("Task Preset is quick: no independent review, so there is no Reviewer turn. If the Implementer has finished, move the task to IMPLEMENTED with '.\scripts\handoff.ps1 preset -Set quick', then run '.\scripts\handoff.ps1 verify' and commit. To have it reviewed instead: .\scripts\handoff.ps1 preset -Set standard")
+    }
     $reviewPass = "code"
     if ($critical -and $reviewFiles.Count -gt 0) { $reviewPass = Get-CriticalReviewStage -Files @($reviewFiles) }
     $lastTurnActor = Get-LastUpdateActorTool
@@ -8197,7 +9499,8 @@ function Show-ReviewPlan {
         Write-Host "Review:              $(Get-SingleVendorReviewLine -Tool $Plan.BoundReviewer)"
     }
     # v3.20.1: shown only when it changes the review: a critical task, or a broken line.
-    if (-not $Plan.Preset.Ok) {
+    # v3.20.2: or a quick task, which is refused.
+    if (-not $Plan.Preset.Ok -or $Plan.Preset.Effective -eq "quick") {
         Write-Host "Task Preset:         $($Plan.Preset.Display)"
     } elseif ($Plan.Critical) {
         Write-Host "Task Preset:         $($Plan.Preset.Display)"
@@ -8615,8 +9918,33 @@ function Hide-CredentialText {
 # v3.19.0's "& powershell.exe ... 2>&1" gave review-run, so the Results line and the failing
 # names are read from the same text as before. npm checks keep two streams, stdout first, as
 # v3.19.0's npm runner did; their tail is the only output a Reviewer prompt carries.
+# v3.20.2 (review fix): configuration that changes what npm runs without showing in the
+# reviewed diff. npm reads every npm_config_* variable (any case), script-shell among them, so
+# 'npm_config_script_shell=<a program that exits 0>' turned a failing test into a pass. The
+# Verifier's npm runs take none of them from this process, and npm is told the script shell
+# itself: npm's own default, cmd.exe on Windows (/bin/sh elsewhere), by full path.
+# v3.20.2 (review fix): and --ignore-scripts=false, so an .npmrc saying ignore-scripts=true
+# cannot skip a check's pre- and post-scripts.
+function Get-NpmScriptShell {
+    if ($env:OS -eq "Windows_NT") { return (Join-Path ([System.Environment]::GetFolderPath("System")) "cmd.exe") }
+    return "/bin/sh"
+}
+
+# v3.20.2 (review fix): the npm_config_* variables of an environment, by exact name. On Unix
+# npm_config_cache and NPM_CONFIG_CACHE are two variables; a case-insensitive table merged
+# them, so only one was put back after the check.
+function Select-NpmConfigVariables {
+    param([System.Collections.IDictionary]$Variables)
+    $held = [System.Collections.Generic.Dictionary[string,string]]::new([System.StringComparer]::Ordinal)
+    foreach ($entry in @($Variables.GetEnumerator())) {
+        $settingName = [string]$entry.Key
+        if ($settingName -match '^(?i)npm_config_') { $held[$settingName] = [string]$entry.Value }
+    }
+    return ,$held
+}
+
 function Invoke-ProjectCheck {
-    param([string]$FilePath, [string[]]$ArgumentList, [int]$CheckTimeoutSeconds = 0, [switch]$MergeStreams)
+    param([string]$FilePath, [string[]]$ArgumentList, [int]$CheckTimeoutSeconds = 0, [switch]$MergeStreams, [switch]$CleanNpmEnvironment)
     $tmpOut = [System.IO.Path]::GetTempFileName()
     $tmpErr = [System.IO.Path]::GetTempFileName()
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -8632,8 +9960,19 @@ function Invoke-ProjectCheck {
             $startFile = Join-Path $env:SystemRoot 'System32\cmd.exe'
             $startArgs = @('/d', '/s', '/c', ('""' + $suiteHost + '" ' + (@($ArgumentList) -join ' ') + ' 2>&1"'))
         }
-        $proc = Start-Process -FilePath $startFile -ArgumentList $startArgs -NoNewWindow -PassThru `
-            -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
+        # The child inherits this process's environment when it starts, so the npm settings are
+        # taken out for that moment only and put back at once.
+        $heldNpmSettings = [System.Collections.Generic.Dictionary[string,string]]::new([System.StringComparer]::Ordinal)
+        if ($CleanNpmEnvironment) {
+            $heldNpmSettings = Select-NpmConfigVariables -Variables ([System.Environment]::GetEnvironmentVariables("Process"))
+            foreach ($settingName in @($heldNpmSettings.Keys)) { [System.Environment]::SetEnvironmentVariable($settingName, $null, "Process") }
+        }
+        try {
+            $proc = Start-Process -FilePath $startFile -ArgumentList $startArgs -NoNewWindow -PassThru `
+                -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
+        } finally {
+            foreach ($settingName in @($heldNpmSettings.Keys)) { [System.Environment]::SetEnvironmentVariable($settingName, $heldNpmSettings[$settingName], "Process") }
+        }
         try { $null = $proc.Handle } catch { }
         $waitMs = -1
         if ($CheckTimeoutSeconds -gt 0) { $waitMs = $CheckTimeoutSeconds * 1000 }
@@ -8707,9 +10046,12 @@ function Get-VerifyTreeSnapshot {
     $result = @{ Ok = $false; Files = @() }
     $tree = Get-GitChangedFilesForRelease
     if (-not $tree.Ok) { return $result }
+    # v3.20.2 (review fix): a staged rename is bound by its source too (MISSING when it
+    # moved away), so a deletion staged after the checks makes the record stale; and the
+    # set is ordinal, so two paths that differ only in letter case are both bound.
+    $boundPaths = @($tree.Files) + @(Get-StatusRenameSourcePaths)
     $files = [System.Collections.Generic.List[object]]::new()
-    foreach ($p in @($tree.Files | Sort-Object -Unique)) {
-        if ([string]::IsNullOrEmpty([string]$p)) { continue }
+    foreach ($p in (Get-UniqueOrdinalPaths -Paths $boundPaths)) {
         $files.Add([ordered]@{ path = [string]$p; sha256 = (Get-ReviewFileHash -RelativePath $p) })
     }
     $result.Ok = $true
@@ -8856,7 +10198,7 @@ function Invoke-Verifier {
                     $run = $suiteRun
                 } else {
                     Write-Host "Running the project's '$($check.Name)' script for $Purpose (outside the sandbox, timeout ${NpmTimeoutSeconds}s)..."
-                    $run = Invoke-ProjectCheck -FilePath $plan.NpmPath -ArgumentList @('run', $check.Name) -CheckTimeoutSeconds $NpmTimeoutSeconds
+                    $run = Invoke-ProjectCheck -FilePath $plan.NpmPath -ArgumentList @('run', $check.Name, ('--script-shell=' + (Get-NpmScriptShell)), '--ignore-scripts=false') -CheckTimeoutSeconds $NpmTimeoutSeconds -CleanNpmEnvironment
                     if ($run.TimedOut) { $checkStatus = "timeout" }
                     elseif (-not $run.Started) { $checkStatus = "error" }
                     elseif ($run.ExitCode -eq 0) { $checkStatus = "pass" }
@@ -9107,12 +10449,6 @@ function Write-VerifierStatusLine {
 # files that turn just changed, and the Implementer could have written it. Only verify and
 # review-run write the next one. This holds for a turn that ends through the harness; a
 # harness killed mid-turn never reaches this line.
-function Clear-VerifyRecordAfterImplementerTurn {
-    param([string]$CommandLabel)
-    if (-not (Remove-VerifyRecord)) {
-        Write-Host "WARNING: ${CommandLabel}: $VerifyRecordName could not be removed after the Implementer turn. Delete it by hand: it does not describe the files this turn changed."
-    }
-}
 
 # True when this process is the one a verify started for its checks: the variable names the
 # starter and the starter is this process's real parent. When the parent cannot be read the
@@ -9309,6 +10645,23 @@ function Get-ReviewFileHash {
 # provenance. It also cannot make one vendor's model see what a second vendor would.
 $HarnessReviewEvidencePattern = '^\s*\{\s*"handoffReviewEvidence"\s*:'
 
+# v3.20.2 (review fix): the turn owned this .jsonl and may have left a last line with no line
+# end, which would swallow the record. The file is ended first, and the record is read back
+# and must parse as the last line on its own; otherwise this throws and the caller refuses.
+function Add-HarnessRecordLine {
+    param([string]$Path, [string]$Json)
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        $existing = [System.IO.File]::ReadAllBytes($Path)
+        if ($existing.Length -gt 0 -and $existing[$existing.Length - 1] -ne 10) {
+            [System.IO.File]::AppendAllText($Path, "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+        }
+    }
+    Add-Content -LiteralPath $Path -Value $Json -Encoding utf8 -ErrorAction Stop
+    $last = @(Get-Content -Encoding UTF8 -LiteralPath $Path | Where-Object { ([string]$_).Trim() -ne "" } | Select-Object -Last 1)
+    if ($last.Count -ne 1 -or ([string]$last[0]).Trim() -cne $Json) { throw "the harness record is not on a line of its own in $(Split-Path -Leaf $Path)" }
+    try { $null = ([string]$last[0]).Trim() | ConvertFrom-Json -ErrorAction Stop } catch { throw "the harness record in $(Split-Path -Leaf $Path) does not parse on its own line" }
+}
+
 function Write-HarnessReviewEvidence {
     param([string]$JsonlPath, [string]$LastPath, [string]$Kind, [object[]]$Files, [string]$Reviewer, [string]$Implementer)
     $record = [ordered]@{
@@ -9323,7 +10676,7 @@ function Write-HarnessReviewEvidence {
         writtenUtc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     }
     $json = $record | ConvertTo-Json -Compress -Depth 6
-    Add-Content -LiteralPath $JsonlPath -Value $json -Encoding utf8 -ErrorAction Stop
+    Add-HarnessRecordLine -Path $JsonlPath -Json $json
 }
 
 # SHA-256 of the one harness record line, or "" when there is not exactly one. review-apply
@@ -9361,10 +10714,10 @@ function Get-HarnessReviewEvidenceRecords {
 # its own record (kind security), and its own two lines in the review-apply record. -Prefix
 # names the rule in each reason; the default keeps every v3.20.0 message as it was.
 function Test-HarnessReviewEvidence {
-    param([string]$Kind = "code", [string[]]$Files = @(), [switch]$RequireApproved, [switch]$RequireApplied, [string]$Pass = "code", [string]$Prefix = "Single-vendor review")
+    param([string]$Kind = "code", [string[]]$Files = @(), [switch]$RequireApproved, [switch]$RequireApplied, [string]$Pass = "code", [string]$Prefix = "Single-vendor review", [string]$CaptureName = "")
     $errors = [System.Collections.Generic.List[string]]::new()
     $prefix = $Prefix
-    $lastName = $ReviewLastName
+    $lastName = if ($CaptureName -ne "") { $CaptureName } else { $ReviewLastName }
     $jsonlName = $ReviewJsonlName
     $captureLabel = "Capture SHA-256"
     $recordLabel = "Harness Record SHA-256"
@@ -9449,19 +10802,35 @@ function Test-HarnessReviewEvidence {
         if ($null -eq $entry -or $null -eq $entry.path) { continue }
         $recorded[[string]$entry.path] = [string]$entry.sha256
     }
-    if (-not (Test-SameFileSet -Expected @($Files) -Actual @($recorded.Keys))) {
-        $errors.Add("${prefix}: the harness review covered [$([string]::Join(', ', @($recorded.Keys)))], but the files declared now are [$([string]::Join(', ', @($Files)))]. Run 'handoff.ps1 review-run' on the current Changed Files.")
+    # v3.20.2 (review fix): a code or security review is bound to the sources of staged
+    # renames too, so a deletion staged after the review makes it stale.
+    $boundNow = if ($Kind -eq "plan") { @($Files) } else { @(Get-UniqueOrdinalPaths -Paths (@($Files) + @(Get-StatusRenameSourcePaths))) }
+    if (-not (Test-SameFileSet -Expected @($boundNow) -Actual @($recorded.Keys))) {
+        $errors.Add("${prefix}: the harness review covered [$([string]::Join(', ', @($recorded.Keys)))], but the files declared now are [$([string]::Join(', ', @($boundNow)))] (rename sources included), so the review is stale. Run 'handoff.ps1 review-run' on the current Changed Files.")
     } else {
         $changed = @()
-        foreach ($f in $Files) {
+        foreach ($f in $boundNow) {
             $was = $recorded[[string]$f]
             if ($was -eq "UNREADABLE" -or $was -ne (Get-ReviewFileHash -RelativePath $f)) { $changed += $f }
         }
         if ($changed.Count -gt 0) {
-            $errors.Add("${prefix}: these files changed after the harness review read them: $([string]::Join(', ', $changed)). The verdict covers other bytes; run 'handoff.ps1 review-run' again.")
+            $errors.Add("${prefix}: these files changed after the harness review read them: $([string]::Join(', ', $changed)). The verdict covers other bytes, so the review is stale; run 'handoff.ps1 review-run' again.")
         }
     }
     return ,$errors
+}
+
+# v3.20.2 (review fix): a standard task reviewed by review-run under separate-tool. Every review
+# now leaves a harness record bound to the bytes it read, so when this task's code review has
+# one, commit and release check it against the bytes on disk (rename sources included)
+# and refuse a review that is stale. A REVIEW_DONE with no harness record for this
+# task (set by hand, or a review in a chat window) is not checked here, as before v3.20.2.
+function Get-StandardReviewRecordErrors {
+    param([string[]]$Files)
+    $records = Get-HarnessReviewEvidenceRecords -JsonlName $ReviewJsonlName
+    $mine = @($records | Where-Object { ($_ -isnot [string]) -and ([string]$_.task -ceq [string]$CurrentTask) -and ([string]$_.kind -eq "code") })
+    if ($mine.Count -eq 0) { return ,([System.Collections.Generic.List[string]]::new()) }
+    return (Test-HarnessReviewEvidence -Kind "code" -Files @($Files) -Prefix "Review (harness record of review-run)")
 }
 
 # --- v3.20.1: a critical task's two review passes ---
@@ -9750,7 +11119,14 @@ function Invoke-ReviewRun {
     if ($plan.Critical -and -not $securityPass) {
         Remove-Item (Join-Path $repoRoot $SecurityReviewJsonlName), (Join-Path $repoRoot $SecurityReviewLastName) -Force -ErrorAction SilentlyContinue
     }
+    # v3.20.2 (review fix): the Reviewer turn owns only its two capture files.
+    $reviewTurnOwned = @((Split-Path -Leaf $lastPath), (Split-Path -Leaf $jsonlPath))
+    $protocolBefore = Save-ProtocolSnapshot
+    $reviewRestored = @()
+    $reviewRestoreDone = $false
 
+    # v3.20.2 (review fix): the boundary runs in finally, on every way out of the turn.
+    try {
     if ($plan.ReviewerIsCodex) {
         # Run Codex as a tracked child process with a hard timeout. The prompt is written to a
         # temp file and fed to StandardInput (codex exec -), so a multi-word prompt is never
@@ -9766,8 +11142,12 @@ function Invoke-ReviewRun {
         $argList += @(Get-CodexEffortArgs)
         $argList += @('--cd', $repoRoot, '--sandbox', 'read-only', '--ephemeral', '--json', '--output-last-message', $lastPath, '-')
         try {
+            [void](Initialize-HandoffJobType)
             $proc = Start-Process -FilePath $plan.Cli.Path -ArgumentList $argList -NoNewWindow -PassThru `
                 -RedirectStandardInput $promptFile -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
+            # v3.20.2 (review fix): the Codex turn in a job that kills every process it started.
+            $codexTurnJob = New-HandoffProcessJob -Process $proc
+            Set-TurnContainment -Reason (Get-TurnContainmentFailure -Job $codexTurnJob -Process $proc)
         } catch {
             Write-Host "review-run: blocked."
             Write-Host "Reason: Failed to start the Codex CLI: $_"
@@ -9781,12 +11161,13 @@ function Invoke-ReviewRun {
         # ExitCode, which would make a successful run look like a non-zero failure.
         try { $null = $proc.Handle } catch { }
 
-        if ($proc.WaitForExit($TimeoutSeconds * 1000)) {
+        if (Wait-TurnExit -Process $proc -Seconds $TimeoutSeconds) {
             $codexExit = $proc.ExitCode
+            [void](Stop-TurnProcessJob -Job $codexTurnJob)
         } else {
             $timedOut = $true
             # Terminate the whole Codex process tree; a child can outlive a bare Kill().
-            Stop-ProcessTree -ProcessId $proc.Id
+            if (-not (Stop-TurnProcessJob -Job $codexTurnJob)) { Stop-ProcessTree -ProcessId $proc.Id }
             try { $proc.WaitForExit(5000) | Out-Null } catch { }
         }
 
@@ -9804,6 +11185,10 @@ function Invoke-ReviewRun {
         # --output-last-message, so the shared validation below is unchanged.
         $claudeReview = Invoke-ClaudeReadOnlyCapture -TurnRole "Reviewer" -Prompt $reviewPrompt `
             -LastPath $lastPath -JsonlPath $jsonlPath -TurnTimeoutSeconds $TimeoutSeconds -TurnBudgetUsd $BudgetUsd
+        $reviewRestored = @(Restore-ProtocolSnapshot -Snapshot $protocolBefore -Owned $reviewTurnOwned -CommandLabel "review-run" -TurnLabel "Reviewer")
+        $reviewRestoreDone = $true
+        Assert-ProtocolRestored -Restored $reviewRestored -CommandLabel "review-run"
+        Remove-AgentEvidenceLines -JsonlPath $jsonlPath -Pattern $HarnessReviewEvidencePattern -CommandLabel "review-run"
         $timedOut = $claudeReview.TimedOut
         $codexExit = $claudeReview.ExitCode
 
@@ -9811,7 +11196,7 @@ function Invoke-ReviewRun {
         # review. Fail closed and delete any capture it produced: a verdict from a
         # reviewer that touched the work is worth less than no verdict at all.
         if ($claudeReview.SourceChanged) {
-            if (Test-Path $lastPath) { Remove-Item $lastPath -Force -ErrorAction SilentlyContinue }
+            Remove-TurnCapture -Path $lastPath -CommandLabel "review-run"
             Write-Host ""
             # v3.20.0: a turn that broke the read-only boundary cannot be trusted with
             # anything it could reach, the Verifier's record included.
@@ -9832,6 +11217,25 @@ function Invoke-ReviewRun {
         }
     }
 
+    } finally {
+        # Once only: after the Claude branch restored, a refused turn deletes VERIFY_LAST.json on
+        # purpose, and a second restore must not bring it back.
+        if (-not $reviewRestoreDone) { $reviewRestored = @($reviewRestored) + @(Restore-ProtocolSnapshot -Snapshot $protocolBefore -Owned $reviewTurnOwned -CommandLabel "review-run" -TurnLabel "Reviewer") }
+        Assert-ProtocolRestored -Restored $reviewRestored -CommandLabel "review-run"
+        Assert-TurnContained -CommandLabel "review-run"
+        Remove-AgentEvidenceLines -JsonlPath $jsonlPath -Pattern $HarnessReviewEvidencePattern -CommandLabel "review-run"
+    }
+    # v3.20.2 (review fix): a Reviewer turn that wrote anything but its capture is not a review,
+    # whichever tool ran it; what it wrote was put back above, and its capture is discarded.
+    if ($reviewRestored.Count -gt 0) {
+        Remove-TurnCapture -Path $lastPath -CommandLabel "review-run"
+        Write-Host ""
+        Write-Host "review-run: blocked - the read-only Reviewer turn changed protocol files: $([string]::Join(', ', $reviewRestored))."
+        Write-Host "Stop category: Protocol Repair - a Reviewer must never edit what it reviews or the protocol's records."
+        Write-Host "The files were put back as they were before the turn and any captured verdict from this run was discarded. No git changes were made."
+        Write-Host ""
+        exit 5
+    }
     Invoke-CredentialLeakGate -CommandLabel "review-run"
     Write-Host ""
     if ($timedOut) {
@@ -9841,7 +11245,7 @@ function Invoke-ReviewRun {
             Write-Host "Partial, INCOMPLETE Codex output was preserved (NOT a verdict): $(Split-Path -Leaf $jsonlPath)"
         }
         # A partial/empty last-message file must never be mistaken for a completed verdict.
-        if (Test-Path $lastPath) { Remove-Item $lastPath -Force -ErrorAction SilentlyContinue }
+        Remove-TurnCapture -Path $lastPath -CommandLabel "review-run"
         Write-Host "No $(Split-Path -Leaf $lastPath) final verdict exists for this run."
         if (-not [string]::IsNullOrWhiteSpace($stderrText)) {
             Write-Host "Codex stderr (partial, before termination):"
@@ -9884,7 +11288,9 @@ function Invoke-ReviewRun {
     # schema parse and all review guards. The no-capture + null/0 case already failed closed
     # above (exit 6), so reaching here with a null exit means a verdict file exists.
     if ($null -ne $codexExit -and $codexExit -ne 0) {
-        Write-Host "review-run: Codex exited with a non-zero code ($codexExit)."
+        # v3.20.2 (review fix): a failed turn leaves nothing review-apply could use.
+        Remove-TurnCapture -Path $lastPath -CommandLabel "review-run"
+        Write-Host "review-run: Codex exited with a non-zero code ($codexExit). Its capture was discarded."
         Write-Host "Captured JSONL (if any): $(Split-Path -Leaf $jsonlPath)"
         if (-not [string]::IsNullOrWhiteSpace($stderrText)) {
             Write-Host "Codex stderr:"
@@ -9897,11 +11303,22 @@ function Invoke-ReviewRun {
     }
 
     # v3.20.1: a critical task's pass leaves a harness record under either review rule.
-    if ((Test-FreshContextReview) -or $plan.Critical) {
+    # v3.20.2 (review fix): every review does, so review-apply applies only a capture this
+    # harness wrote, and a code or security record binds rename sources too.
+    if ($harnessEvidenceKind -ne "plan") {
+        $boundFiles = [System.Collections.Generic.List[object]]::new()
+        foreach ($entry in @($harnessEvidenceFiles)) { $boundFiles.Add($entry) }
+        $boundNames = @($boundFiles | ForEach-Object { [string]$_.path })
+        foreach ($source in @(Get-StatusRenameSourcePaths)) {
+            if ($boundNames -cnotcontains $source) { $boundFiles.Add([ordered]@{ path = [string]$source; sha256 = (Get-ReviewFileHash -RelativePath $source) }); $boundNames += $source }
+        }
+        $harnessEvidenceFiles = $boundFiles
+    }
+    if ($true) {
         try {
             Write-HarnessReviewEvidence -JsonlPath $jsonlPath -LastPath $lastPath -Kind $harnessEvidenceKind -Files @($harnessEvidenceFiles) -Reviewer $plan.BoundReviewer -Implementer $plan.BoundImplementer
         } catch {
-            Remove-Item $lastPath -Force -ErrorAction SilentlyContinue
+            Remove-TurnCapture -Path $lastPath -CommandLabel "review-run"
             Write-Host "review-run: blocked."
             Write-Host "Reason: the harness evidence record could not be written to $(Split-Path -Leaf $jsonlPath) ($_). A verdict without it cannot count here, so the capture was discarded."
             Write-Host "Stop category: Environment/Preflight - not a user decision."
@@ -10212,7 +11629,7 @@ function Get-ReviewApplyPlan {
         $verdictPath = Join-Path (Get-Location).Path $SecurityReviewLastName
     }
     $verdict = Get-VerdictFromCapture -Path $verdictPath -ExpectedTask $CurrentTask -BoundReviewer $base.BoundReviewer -CaptureName $captureName
-    return @{ Base = $base; Verdict = $verdict; CaptureName = $captureName }
+    return @{ Base = $base; Verdict = $verdict; CaptureName = $captureName; CaptureLeaf = (Split-Path -Leaf $verdictPath) }
 }
 
 function Show-ReviewApplyPlan {
@@ -10252,6 +11669,16 @@ function Show-ReviewApplyPlan {
 }
 
 function Invoke-ReviewApply {
+    # v3.20.2 (review fix): an integrity hold refuses before anything is read or applied.
+    $integrityError = Get-IntegrityHoldError
+    if ($integrityError -ne "") {
+        Write-Host ""
+        Write-Host "review-apply: blocked."
+        Write-Host "Reason: $integrityError"
+        Write-Host "No files were changed and AI_HANDOFF.md was not modified."
+        Write-Host ""
+        exit 1
+    }
     $plan = Get-ReviewApplyPlan
     $base = $plan.Base
     $verdict = $plan.Verdict
@@ -10295,6 +11722,20 @@ function Invoke-ReviewApply {
             Write-Host "review-apply: blocked."
             foreach ($e in $applyEvidenceErrors) { Write-Host "Reason: $e" }
             Write-Host "Stop category: Protocol Repair - a correction, not a product decision."
+            Write-Host "No files were changed and AI_HANDOFF.md was not modified."
+            Write-Host ""
+            exit 1
+        }
+    } else {
+        # v3.20.2 (review fix): under separate-tool too, apply only a capture review-run wrote in
+        # its own run, for these bytes: a capture written by any other hand is refused.
+        $applyKind = if ($base.PlanMode) { "plan" } else { "code" }
+        $applyFiles = if ($base.PlanMode) { @("AI_HANDOFF.md") } else { @($base.ReviewFiles) }
+        $applyEvidenceErrors = Test-HarnessReviewEvidence -Kind $applyKind -Files $applyFiles -Prefix "Review evidence" -CaptureName $plan.CaptureLeaf
+        if ($applyEvidenceErrors.Count -gt 0) {
+            Write-Host "review-apply: blocked."
+            foreach ($e in $applyEvidenceErrors) { Write-Host "Reason: $e" }
+            Write-Host "Stop category: Protocol Repair - run 'handoff.ps1 review-run' to capture a verdict this harness wrote."
             Write-Host "No files were changed and AI_HANDOFF.md was not modified."
             Write-Host ""
             exit 1
@@ -10619,7 +12060,7 @@ function Invoke-MasterRun {
         "Line 4 must be 'REVIEWER: ' followed by a tool name or TBD. " +
         "Line 5 must be 'TASK: ' followed by the current Current Task exactly. " +
         "Line 6 must be 'MODEL_PROFILE: ' followed by exactly one of inherit, economy, cheap_readonly, standard, or high_reasoning. Choose the least expensive profile that can reliably complete and verify the work; use high_reasoning only for expensive-to-get-wrong work. " +
-        "Line 7 must be 'TASK_PRESET: ' followed by exactly one of standard or critical. Choose critical when the task touches secrets, database schema or data, authentication or payments, or when a mistake would be costly or hard to undo; otherwise standard. A critical task gets a second, security review. " +
+        "Line 7 must be 'TASK_PRESET: ' followed by exactly one of standard, critical or quick. Choose critical when the task touches secrets, database schema or data, authentication or payments, or when a mistake would be costly or hard to undo; otherwise standard. A critical task gets a second, security review. You may propose quick for a small change of at most five files outside those areas; quick has no independent review, and only the user can set it, so it is shown to the user as a suggestion and the level stays as it is. " +
         "Line 8 must be 'REASON: ' followed by a single concise one-line reason. " +
         "Do not write MASTER_RECOMMENDATION, WAITING_FOR, IMPLEMENTER, REVIEWER, TASK, MODEL_PROFILE, TASK_PRESET, or REASON at the start of any earlier line."
 
@@ -10642,7 +12083,14 @@ function Invoke-MasterRun {
 
     # Clear any stale capture artifacts so old/partial output is never mistaken for this run.
     Remove-Item $jsonlPath, $lastPath -Force -ErrorAction SilentlyContinue
+    # v3.20.2 (review fix): the Master turn owns only its two capture files.
+    $masterTurnOwned = @((Split-Path -Leaf $lastPath), (Split-Path -Leaf $jsonlPath))
+    $protocolBefore = Save-ProtocolSnapshot
+    $masterRestored = @()
+    $masterRestoreDone = $false
 
+    # v3.20.2 (review fix): the boundary runs in finally, on every way out of the turn.
+    try {
     if ($plan.MasterIsCodex) {
         # Run Codex as a tracked child process with a hard timeout (same pattern as review-run):
         # prompt on stdin, stdout/stderr to temp files, real PID for a process-tree kill.
@@ -10655,8 +12103,12 @@ function Invoke-MasterRun {
         $argList += @(Get-CodexEffortArgs)
         $argList += @('--cd', $repoRoot, '--sandbox', 'read-only', '--ephemeral', '--json', '--output-last-message', $lastPath, '-')
         try {
+            [void](Initialize-HandoffJobType)
             $proc = Start-Process -FilePath $plan.Cli.Path -ArgumentList $argList -NoNewWindow -PassThru `
                 -RedirectStandardInput $promptFile -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
+            # v3.20.2 (review fix): the Codex turn in a job that kills every process it started.
+            $codexTurnJob = New-HandoffProcessJob -Process $proc
+            Set-TurnContainment -Reason (Get-TurnContainmentFailure -Job $codexTurnJob -Process $proc)
         } catch {
             Write-Host "master-run: blocked."
             Write-Host "Reason: Failed to start the Codex CLI: $_"
@@ -10668,11 +12120,12 @@ function Invoke-MasterRun {
         # Cache the handle so $proc.ExitCode is reliable after exit (a never-touched handle reads null).
         try { $null = $proc.Handle } catch { }
 
-        if ($proc.WaitForExit($TimeoutSeconds * 1000)) {
+        if (Wait-TurnExit -Process $proc -Seconds $TimeoutSeconds) {
             $codexExit = $proc.ExitCode
+            [void](Stop-TurnProcessJob -Job $codexTurnJob)
         } else {
             $timedOut = $true
-            Stop-ProcessTree -ProcessId $proc.Id
+            if (-not (Stop-TurnProcessJob -Job $codexTurnJob)) { Stop-ProcessTree -ProcessId $proc.Id }
             try { $proc.WaitForExit(5000) | Out-Null } catch { }
         }
 
@@ -10688,11 +12141,15 @@ function Invoke-MasterRun {
         # it, so it runs under the same read-only enforcement as the Reviewer.
         $claudeMaster = Invoke-ClaudeReadOnlyCapture -TurnRole "Master" -Prompt $masterPrompt `
             -LastPath $lastPath -JsonlPath $jsonlPath -TurnTimeoutSeconds $TimeoutSeconds -TurnBudgetUsd $BudgetUsd
+        $masterRestored = @(Restore-ProtocolSnapshot -Snapshot $protocolBefore -Owned $masterTurnOwned -CommandLabel "master-run" -TurnLabel "Master")
+        $masterRestoreDone = $true
+        Assert-ProtocolRestored -Restored $masterRestored -CommandLabel "master-run"
+        Remove-AgentEvidenceLines -JsonlPath $jsonlPath -Pattern $MasterEvidencePattern -CommandLabel "master-run"
         $timedOut = $claudeMaster.TimedOut
         $codexExit = $claudeMaster.ExitCode
 
         if ($claudeMaster.SourceChanged) {
-            if (Test-Path $lastPath) { Remove-Item $lastPath -Force -ErrorAction SilentlyContinue }
+            Remove-TurnCapture -Path $lastPath -CommandLabel "master-run"
             Write-Host ""
             # v3.20.0: a turn that broke the read-only boundary cannot be trusted with
             # anything it could reach, the Verifier's record included.
@@ -10709,6 +12166,23 @@ function Invoke-MasterRun {
         }
     }
 
+    } finally {
+        if (-not $masterRestoreDone) { $masterRestored = @($masterRestored) + @(Restore-ProtocolSnapshot -Snapshot $protocolBefore -Owned $masterTurnOwned -CommandLabel "master-run" -TurnLabel "Master") }
+        Assert-ProtocolRestored -Restored $masterRestored -CommandLabel "master-run"
+        Assert-TurnContained -CommandLabel "master-run"
+        Remove-AgentEvidenceLines -JsonlPath $jsonlPath -Pattern $MasterEvidencePattern -CommandLabel "master-run"
+    }
+    # v3.20.2 (review fix): a Master turn that wrote anything but its capture is refused,
+    # whichever tool ran it; what it wrote was put back above, and its capture is discarded.
+    if ($masterRestored.Count -gt 0) {
+        Remove-TurnCapture -Path $lastPath -CommandLabel "master-run"
+        Write-Host ""
+        Write-Host "master-run: blocked - the read-only Master turn changed protocol files: $([string]::Join(', ', $masterRestored))."
+        Write-Host "Stop category: Protocol Repair - a Master routes work and must never perform it."
+        Write-Host "The files were put back as they were before the turn and any captured recommendation from this run was discarded. No git changes were made."
+        Write-Host ""
+        exit 5
+    }
     Invoke-CredentialLeakGate -CommandLabel "master-run"
     Write-Host ""
     if ($timedOut) {
@@ -10717,7 +12191,7 @@ function Invoke-MasterRun {
         if (Test-Path $jsonlPath) {
             Write-Host "Partial, INCOMPLETE Codex output was preserved (NOT a recommendation): $MasterJsonlName"
         }
-        if (Test-Path $lastPath) { Remove-Item $lastPath -Force -ErrorAction SilentlyContinue }
+        Remove-TurnCapture -Path $lastPath -CommandLabel "master-run"
         Write-Host "No $MasterLastName final recommendation exists for this run."
         if (-not [string]::IsNullOrWhiteSpace($stderrText)) {
             Write-Host "Codex stderr (partial, before termination):"
@@ -10754,7 +12228,9 @@ function Invoke-MasterRun {
     # Match review-run: a captured final recommendation is authoritative when the
     # process exit code is unavailable/null; only a concrete non-zero code fails.
     if ($null -ne $codexExit -and $codexExit -ne 0) {
-        Write-Host "master-run: Codex exited with a non-zero code ($codexExit)."
+        # v3.20.2 (review fix): a failed turn leaves nothing master-apply could use.
+        Remove-TurnCapture -Path $lastPath -CommandLabel "master-run"
+        Write-Host "master-run: Codex exited with a non-zero code ($codexExit). Its capture was discarded."
         Write-Host "Captured JSONL (if any): $MasterJsonlName"
         if (-not [string]::IsNullOrWhiteSpace($stderrText)) {
             Write-Host "Codex stderr:"
@@ -10766,6 +12242,17 @@ function Invoke-MasterRun {
         exit 5
     }
 
+    # v3.20.2 (review fix): master-apply applies only a capture this harness wrote in its run.
+    try {
+        Write-MasterCaptureEvidence -JsonlPath $jsonlPath -LastPath $lastPath
+    } catch {
+        Remove-TurnCapture -Path $lastPath -CommandLabel "master-run"
+        Write-Host "master-run: blocked."
+        Write-Host "Reason: the harness record could not be written to $MasterJsonlName ($_). A recommendation without it cannot be applied, so the capture was discarded."
+        Write-Host "No git changes were made and AI_HANDOFF.md was not modified."
+        Write-Host ""
+        exit 5
+    }
     Write-Host "master-run: complete (read-only capture)."
     Write-Host "Captured artifacts (local, gitignored - do not commit):"
     Write-Host "  $MasterJsonlName"
@@ -10839,7 +12326,7 @@ function Get-MasterRecommendationFromCapture {
         [void]($taskPresetLines[0] -match '^\s*TASK_PRESET:\s*(.+?)\s*$')
         $capturedTaskPreset = $Matches[1].Trim().ToLowerInvariant()
         if ($TaskPresetValues -notcontains $capturedTaskPreset) {
-            $result.Error = "TASK_PRESET must be exactly standard or critical (found: '$($Matches[1].Trim())')."
+            $result.Error = "TASK_PRESET must be exactly standard, critical or quick (found: '$($Matches[1].Trim())')."
             return $result
         }
     }
@@ -10918,6 +12405,41 @@ function Get-MasterRecommendationFromCapture {
     return $result
 }
 
+# v3.20.2 (review fix): the Master's capture, bound to the run that wrote it, as review-run's
+# harness record binds a verdict: one record line in MASTER.jsonl with the task and the SHA-256
+# of MASTER_LAST.md. master-apply refuses a capture that no record of this harness names.
+$MasterEvidencePattern = '^\s*\{\s*"handoffMasterEvidence"\s*:'
+function Write-MasterCaptureEvidence {
+    param([string]$JsonlPath, [string]$LastPath)
+    $record = [ordered]@{
+        handoffMasterEvidence = 1
+        writtenBy = "handoff.ps1 master-run"
+        task = $CurrentTask
+        capture = (Get-ReviewFileHash -RelativePath (Split-Path -Leaf $LastPath))
+        writtenUtc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    }
+    Add-HarnessRecordLine -Path $JsonlPath -Json ($record | ConvertTo-Json -Compress)
+}
+function Get-MasterCaptureEvidenceError {
+    param([string]$CapturePath)
+    $jsonl = Join-Path (Get-Location) $MasterJsonlName
+    $legacy = Join-Path (Get-Location) $LegacyMasterJsonlName
+    $lines = @()
+    foreach ($candidate in @($jsonl, $legacy)) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $lines += @(Get-Content -Encoding UTF8 -LiteralPath $candidate | Where-Object { $_ -match $MasterEvidencePattern }) }
+    }
+    if ($lines.Count -ne 1) {
+        return "The Master capture is not bound to a master-run of this harness: $MasterJsonlName carries $($lines.Count) harness records, and one master-run writes exactly one. Run 'handoff.ps1 master-run'."
+    }
+    $record = $null
+    try { $record = ([string]$lines[0]).Trim() | ConvertFrom-Json -ErrorAction Stop } catch { $record = $null }
+    if ($null -eq $record -or $null -eq $record.capture -or $null -eq $record.task) { return "The harness record in $MasterJsonlName is malformed. Run 'handoff.ps1 master-run' again." }
+    if ([string]$record.task -cne [string]$CurrentTask) { return "The harness record in $MasterJsonlName is for task '$($record.task)', not '$CurrentTask'. Run 'handoff.ps1 master-run'." }
+    $now = Get-ReviewFileHash -RelativePath (Split-Path -Leaf $CapturePath)
+    if ([string]$record.capture -ne $now) { return "$(Split-Path -Leaf $CapturePath) changed after master-run captured it (recorded $($record.capture), now $now). A capture written by any other hand is not the Master's recommendation." }
+    return ""
+}
+
 function Get-MasterApplyPlan {
     $ok = $true
     $errors = [System.Collections.Generic.List[string]]::new()
@@ -10935,6 +12457,10 @@ function Get-MasterApplyPlan {
     # v3.5.0: role-named capture first, legacy vendor-named file as the fallback.
     $recommendationPath = Resolve-CapturePath -RepoRoot (Get-Location).Path -Preferred $MasterLastName -Legacy $LegacyMasterLastName
     $recommendation = Get-MasterRecommendationFromCapture -Path $recommendationPath -ExpectedTask $CurrentTask
+    if ($recommendation.Ok) {
+        $masterEvidenceError = Get-MasterCaptureEvidenceError -CapturePath $recommendationPath
+        if ($masterEvidenceError -ne "") { $ok = $false; $errors.Add($masterEvidenceError) }
+    }
     if ($recommendation.Ok -and $recommendation.Recommendation -ne "BLOCKED") {
         # v3.4.1: compare captures to the binding canonically. A capture naming
         # 'Codex Window' against a binding of 'Codex' is the same tool and must not
@@ -10979,6 +12505,9 @@ function Show-MasterApplyPlan {
         $applyPreset = Get-TaskPresetState
         if ($rec.TaskPreset -eq "critical") {
             Write-Host "Task preset:        critical (proposed by the Master; will be written to Status)"
+        } elseif ($rec.TaskPreset -eq "quick") {
+            # v3.20.2: the Master may propose quick; only the user sets it.
+            Write-Host "Task preset:        quick suggested by the Master; not written (only the user sets quick). The level stays $($applyPreset.Display)"
         } elseif ($rec.TaskPreset -eq "standard") {
             Write-Host "Task preset:        standard proposed; the level stays $($applyPreset.Display) (master-apply never lowers it)"
         } else {
@@ -10996,6 +12525,16 @@ function Show-MasterApplyPlan {
 }
 
 function Invoke-MasterApply {
+    # v3.20.2 (review fix): an integrity hold refuses before anything is read or applied.
+    $integrityError = Get-IntegrityHoldError
+    if ($integrityError -ne "") {
+        Write-Host ""
+        Write-Host "master-apply: blocked."
+        Write-Host "Reason: $integrityError"
+        Write-Host "No files were changed and AI_HANDOFF.md was not modified."
+        Write-Host ""
+        exit 1
+    }
     $plan = Get-MasterApplyPlan
     $rec = $plan.Recommendation
     Show-MasterApplyPlan -Plan $plan
@@ -11112,6 +12651,18 @@ function Invoke-MasterApply {
         Write-Host "  - Implementer ($($rec.Implementer)): follow AI_HANDOFF.md Next Recommended Step."
     } else {
         Write-Host "  - User: resolve the blocker recorded in AI_HANDOFF.md."
+    }
+    # v3.20.2: a quick proposal is the user's decision; master-apply never writes it.
+    if ($rec.TaskPreset -eq "quick") {
+        $script:Lines = @(Get-Content -Encoding UTF8 -Path $HandoffFile)
+        $quickAfter = Get-TaskPresetState
+        Write-Host "  - The Master suggests quick: no independent review; the Implementer, then the Verifier, then your commit."
+        if ($quickAfter.Required) {
+            Write-Host "    It cannot apply: this task touches $([string]::Join(', ', $quickAfter.Reasons)), so it is critical. The level stays $($quickAfter.Display)."
+        } else {
+            Write-Host "    The level stays $($quickAfter.Display). Only you can set quick; to accept it, run:"
+            Write-Host "      .\scripts\handoff.ps1 preset -Set quick"
+        }
     }
     Write-Host "  - This command made no git changes (no add/commit/push/tag) and no deploy/db/secrets actions."
     Write-Host "  - AI_HANDOFF.md remains local and gitignored - do not commit it."
@@ -11362,6 +12913,414 @@ function Invoke-InterruptedCorrectionRecovery {
     return $true
 }
 
+# --- v3.20.2: after an Implementer turn on a quick task ---
+#
+# A quick task has no Reviewer. When an implementation turn (READY_FOR_IMPLEMENTATION) ends
+# through the harness at READY_FOR_REVIEW, or at IMPLEMENTED as IMPLEMENTER.md asks for a
+# quick task, the Verifier runs at once on the bytes the turn left, and the task ends at
+# IMPLEMENTED / Waiting For: User. Whatever the Verifier says, nothing is committed here: the
+# commit needs its PASS for these bytes and the user's token. Returns whether it applied.
+# v3.20.2 (review fix): the boundary of an Implementer turn. An agent turn cannot change the
+# task's level or its authorization, and cannot reach a state only a Reviewer or the user may
+# set:
+#  - The Task Preset and Authorized Operations lines it changed are put back verbatim. The one
+#    change kept is a raise to critical with the authorization untouched.
+#  - The effective level after the turn is never lower than before it (quick < standard <
+#    critical), whichever line the turn edited: a lower one gets the old level written.
+#  - The state must be one an Implementer may set: unchanged, READY_FOR_REVIEW,
+#    PLAN_READY_FOR_REVIEW, QUESTION_FOR_MASTER, RE_GATE_REQUESTED, BLOCKED or WAITING_FOR_USER,
+#    or IMPLEMENTED / Waiting For: User when the task was quick before the turn and still is.
+#    Anything else (REVIEW_DONE above all) becomes READY_FOR_REVIEW / Waiting For: Reviewer.
+# It runs after every Implementer turn that cycle, run-next and loop start. Returns whether it
+# changed anything.
+$ImplementerEndStates = @("READY_FOR_REVIEW", "PLAN_READY_FOR_REVIEW", "QUESTION_FOR_MASTER", "QUESTION_FOR_CODEX", "RE_GATE_REQUESTED", "BLOCKED", "WAITING_FOR_USER")
+
+function Get-CarriedStatusLines {
+    param([string[]]$FromLines = $Lines)
+    $found = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in (Get-SectionLines -Lines $FromLines -Heading "Status")) {
+        if ($line -match $StatusCarriedLinePattern) { $found.Add($line.TrimEnd()) }
+    }
+    # Callers wrap the result in @().
+    return $found.ToArray()
+}
+
+function Get-TaskPresetRank {
+    param([string]$Level)
+    switch ($Level) { "quick" { return 0 } "standard" { return 1 } "critical" { return 2 } }
+    return -1
+}
+
+function Restore-AgentTurnBoundary {
+    param([string]$CommandLabel, [string]$PreState, [string]$PreWaitingFor, [string[]]$PreCarried = @(), [string]$PreEffective, [string[]]$PreStatus = $null, [string]$QuickHold = "")
+    # v3.20.2 (review fix): a document it cannot check or repair is a failure, not "nothing to do".
+    if (-not (Test-Path -LiteralPath $HandoffFile)) { throw "AI_HANDOFF.md is missing after the turn" }
+    Clear-ReadOnlyAttribute -Path $HandoffFile
+    $cur = @(Get-Content -Encoding UTF8 -Path $HandoffFile)
+    $reasons = [System.Collections.Generic.List[string]]::new()
+    # v3.20.2 (review fix): a second '## Status' (or a second copy of any section the gates read)
+    # is not repaired line by line: the Status from before the turn is put back whole, and every
+    # extra copy of those sections is removed.
+    if ((Get-HandoffStructureError -FromLines $cur) -ne "" -and $null -ne $PreStatus) {
+        $rebuilt = [System.Collections.Generic.List[string]]::new()
+        $seenSections = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $skipping = $false
+        foreach ($line in $cur) {
+            if ($line -match '^##\s') {
+                $skipping = $false
+                $name = $line.TrimEnd().Substring(2).Trim()
+                if ($HandoffSingleSections -icontains $name) {
+                    if (-not $seenSections.Add($name)) { $skipping = $true; continue }
+                    if ($name -ieq "Status") {
+                        $rebuilt.Add("## Status")
+                        foreach ($pre in @($PreStatus)) { $rebuilt.Add([string]$pre) }
+                        $skipping = $true
+                        continue
+                    }
+                }
+            }
+            if ($skipping) { continue }
+            $rebuilt.Add($line)
+        }
+        $cur = $rebuilt.ToArray()
+        Set-Content -Path $HandoffFile -Value ($cur -join "`n") -Encoding utf8 -ErrorAction Stop
+        $reasons.Add("the turn wrote a second copy of a section the gates read; the Status from before the turn was put back and the extra sections were removed")
+    }
+    if (@(Get-SectionLines -Lines $cur -Heading "Status").Count -eq 0) { throw "AI_HANDOFF.md has no Status section after the turn" }
+    $preCarriedLines = @($PreCarried | Where-Object { -not [string]::IsNullOrEmpty($_) })
+    $postCarried = @(Get-CarriedStatusLines -FromLines $cur)
+    $carried = $postCarried
+    if (($preCarriedLines -join "`n") -cne ($postCarried -join "`n")) {
+        $preAuth = @($preCarriedLines | Where-Object { $_ -match '^- Authorized Operations:' })
+        $postAuth = @($postCarried | Where-Object { $_ -match '^- Authorized Operations:' })
+        $preHold = @($preCarriedLines | Where-Object { $_ -match '^- Quick Hold:' })
+        $postHold = @($postCarried | Where-Object { $_ -match '^- Quick Hold:' })
+        $postDeclaration = Get-TaskPresetDeclaration -FromLines $cur
+        $raiseOnly = (($preAuth -join "`n") -ceq ($postAuth -join "`n")) -and (($preHold -join "`n") -ceq ($postHold -join "`n")) -and $postDeclaration.Ok -and $postDeclaration.Declared -and $postDeclaration.Value -eq "critical"
+        if (-not $raiseOnly) {
+            $carried = $preCarriedLines
+            $reasons.Add("the Task Preset, Authorized Operations or Quick Hold lines changed during the turn; the lines from before it were put back")
+        }
+    }
+    # v3.20.2 (review fix): the turn changed a file the Verifier runs that git does not show
+    # (node_modules, an .npmrc); the task is no longer quick until the user sets quick again.
+    if ($QuickHold -ne "") {
+        $carried = @(@($carried) | Where-Object { $_ -notmatch '^- Quick Hold:' }) + @("- Quick Hold: $QuickHold")
+        $holdWhy = if ($QuickHold.StartsWith($QuickHoldPrefix)) { "that is what the Verifier runs and git does not show" } else { "so nothing proves the files the Verifier runs are as they were" }
+        $reasons.Add("$QuickHold; $holdWhy, and the task is no longer quick. Reinstall the dependencies yourself (npm ci), check the change, then set quick again: .\scripts\handoff.ps1 preset -Set quick")
+    }
+    # The level these lines give with the tree the turn left, never below the level before.
+    $probe = [System.Collections.Generic.List[string]]::new()
+    $inStatus = $false
+    foreach ($line in $cur) {
+        if ($line.TrimEnd() -eq "## Status") { $probe.Add($line); foreach ($c in @($carried)) { $probe.Add([string]$c) }; $inStatus = $true; continue }
+        if ($inStatus -and $line -match "^##\s") { $inStatus = $false }
+        if ($inStatus -and $line -match $StatusCarriedLinePattern) { continue }
+        $probe.Add($line)
+    }
+    $after = Get-TaskPresetState -FromLines $probe.ToArray()
+    $afterEffective = if ($after.Ok) { $after.Effective } else { "invalid" }
+    if ((Get-TaskPresetRank $PreEffective) -gt 0 -and $after.Ok -and (Get-TaskPresetRank $afterEffective) -lt (Get-TaskPresetRank $PreEffective)) {
+        $carried = @(@($carried) | Where-Object { $_ -notmatch '^- Task Preset:' }) + @("- Task Preset: $PreEffective")
+        $reasons.Add("the level would have dropped from $PreEffective to $afterEffective; it stays $PreEffective")
+        $afterEffective = $PreEffective
+    }
+    $postStatus = Read-HandoffState -Lines $cur
+    $newState = $postStatus.State
+    $newWaitingFor = $postStatus.WaitingFor
+    $unchanged = ($postStatus.State -eq $PreState -and $postStatus.WaitingFor -eq $PreWaitingFor)
+    $quickEnd = ($postStatus.State -eq "IMPLEMENTED" -and $postStatus.WaitingFor -eq "User" -and $PreEffective -eq "quick" -and $afterEffective -eq "quick")
+    if (-not $unchanged -and -not $quickEnd -and ($ImplementerEndStates -notcontains $postStatus.State)) {
+        $reasons.Add("an Implementer turn may not end at $($postStatus.State) / Waiting For: $($postStatus.WaitingFor)")
+        $newState = "READY_FOR_REVIEW"; $newWaitingFor = "Reviewer"
+    }
+    if ($reasons.Count -eq 0) { return $false }
+    $date = (Get-Date).ToString("yyyy-MM-dd")
+    $statusBody = New-HandoffStatusBody -StateValue $newState -WaitingForValue $newWaitingFor -UpdatedBy "Automation ($CommandLabel; boundary of the agent turn)" -UpdatedAt $date -Task $postStatus.CurrentTask -ProfileValue $postStatus.ModelProfile -FromLines $cur -RestoreCarriedLines @($carried)
+    $restored = Set-HandoffSectionBody -Lines $cur -Heading "Status" -NewBody $statusBody
+    if (-not $restored.Ok) { throw "the Status section of AI_HANDOFF.md could not be rewritten" }
+    Set-Content -Path $HandoffFile -Value ($restored.Lines -join "`n") -Encoding utf8 -ErrorAction Stop
+    Write-Host ""
+    Write-Host "${CommandLabel}: BOUNDARY - the agent turn changed what only the user or a Reviewer may change."
+    foreach ($reason in $reasons) { Write-Host "  - $reason" }
+    Write-Host "  Before the turn: $PreState / Waiting For: $PreWaitingFor; $(if ($preCarriedLines.Count -gt 0) { $preCarriedLines -join ' | ' } else { 'no level line (standard)' })"
+    Write-Host "  Now:             $newState / Waiting For: $newWaitingFor; $(if (@($carried).Count -gt 0) { @($carried) -join ' | ' } else { 'no level line (standard)' })"
+    Write-Host "  Only the user sets the level: .\scripts\handoff.ps1 preset -Set <standard|critical|quick>"
+    # v3.20.2 (review fix): read the repaired file back; if it still is not a document and a
+    # state an Implementer may leave, stop here rather than go on with it.
+    $check = @(Get-Content -Encoding UTF8 -Path $HandoffFile)
+    $checkError = Get-HandoffStructureError -FromLines $check
+    $checkStatus = Read-HandoffState -Lines $check
+    $checkPreset = Get-TaskPresetState -FromLines $check
+    $checkQuickEnd = ($checkStatus.State -eq "IMPLEMENTED" -and $checkStatus.WaitingFor -eq "User" -and $PreEffective -eq "quick" -and $checkPreset.Ok -and $checkPreset.Effective -eq "quick")
+    $checkAllowed = (($checkStatus.State -eq $PreState -and $checkStatus.WaitingFor -eq $PreWaitingFor) -or $checkQuickEnd -or ($ImplementerEndStates -contains $checkStatus.State))
+    if ($checkError -ne "" -or -not $checkAllowed) {
+        [void](Write-IntegrityHold -Reason "${BoundaryHoldPrefix}: AI_HANDOFF.md could not be repaired after the $CommandLabel turn" -CommandLabel $CommandLabel)
+        Write-Host ""
+        Write-Host "${CommandLabel}: BOUNDARY FAILURE - AI_HANDOFF.md still is not a state an Implementer turn may leave after the repair ($(if ($checkError -ne '') { $checkError } else { "$($checkStatus.State) / Waiting For: $($checkStatus.WaitingFor)" }))."
+        Write-Host "Stop category: Protocol Repair - correct AI_HANDOFF.md by hand before any other command."
+        Write-Host ""
+        exit 6
+    }
+    return $true
+}
+
+# --- v3.20.2 (review fix): the files the Verifier runs that git does not see ---
+#
+# A quick task's proof is the Verifier's PASS, and npm runs code git never shows: everything
+# under node_modules (the .bin shims above all) and every .npmrc, ignored or not. An Implementer
+# turn that replaced node_modules/.bin/vitest.cmd with a stub, or added an ignored .npmrc, made
+# the checks pass with no change in any snapshot. So before an Implementer turn on a task that
+# is quick, and again right after it, these files are hashed (SHA-256 of the bytes, never a
+# time or a size): every file under every node_modules folder at any depth, except the cache
+# folders tools rewrite on their own (node_modules/.cache and node_modules/.vite); every
+# .npmrc, .yarnrc, .yarnrc.yml and .pnpmrc in the project; the user's ~/.npmrc; and npm's
+# global npmrc in its default place. .git is not walked, and a linked folder is recorded by
+# its target, not followed. Any difference writes a Quick Hold for the first path that differs.
+$VerificationInputConfigNames = @(".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmrc")
+$VerificationInputSkippedCaches = @(".cache", ".vite")
+
+function Get-VerificationInputHash {
+    param([object]$Sha, [string]$Path)
+    try {
+        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+        try { return [System.BitConverter]::ToString($Sha.ComputeHash($stream)).Replace('-', '') } finally { $stream.Dispose() }
+    } catch { return "UNREADABLE" }
+}
+
+# A link's target as written (Text) and as a full path (Full, "" when it cannot be read).
+function Resolve-VerificationInputLink {
+    param([string]$Path)
+    $plain = if ($Path.StartsWith('\\?\')) { $Path.Substring(4) } else { $Path }
+    $text = ""
+    try {
+        $item = Get-Item -LiteralPath $plain -Force -ErrorAction Stop
+        $text = [string](@($item.Target) | Select-Object -First 1)
+    } catch { return @{ Text = "unreadable"; Full = "" } }
+    if ([string]::IsNullOrEmpty($text)) { return @{ Text = "unreadable"; Full = "" } }
+    $full = ""
+    try {
+        $candidate = $text
+        foreach ($longForm in @('\\?\', '\??\')) { if ($candidate.StartsWith($longForm)) { $candidate = $candidate.Substring(4) } }
+        if (-not [System.IO.Path]::IsPathRooted($candidate)) { $candidate = Join-Path (Split-Path -Parent $plain) $candidate }
+        $full = [System.IO.Path]::GetFullPath($candidate).TrimEnd('\', '/')
+    } catch { $full = "" }
+    return @{ Text = $text; Full = $full }
+}
+
+function Get-VerificationInputFingerprint {
+    param([string]$Root = (Get-Location).Path)
+    $map = [System.Collections.Generic.SortedDictionary[string,string]]::new([System.StringComparer]::Ordinal)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $plainRoot = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+        $onWindows = ($env:OS -eq "Windows_NT")
+        $start = $plainRoot
+        # Deep node_modules paths pass the old 260-character limit; the long-path form reads them.
+        if ($onWindows -and -not $start.StartsWith('\\')) { $start = '\\?\' + $start }
+        # v3.20.2 (review fix): a link in scope whose target is inside the project is walked,
+        # once per real folder (a link back to a folder already walked is not followed again).
+        $pathComparer = if ($onWindows) { [System.StringComparer]::OrdinalIgnoreCase } else { [System.StringComparer]::Ordinal }
+        $pathComparison = if ($onWindows) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+        $visited = [System.Collections.Generic.HashSet[string]]::new($pathComparer)
+        [void]$visited.Add($plainRoot)
+        $stack = [System.Collections.Generic.Stack[object]]::new()
+        $stack.Push([object[]]@($start, "", $false))
+        while ($stack.Count -gt 0) {
+            $item = $stack.Pop()
+            $dir = [string]$item[0]; $rel = [string]$item[1]; $inModules = [bool]$item[2]
+            $prefix = if ($rel -eq "") { "" } else { "$rel/" }
+            try {
+                $files = [System.IO.Directory]::GetFiles($dir)
+                $dirs = [System.IO.Directory]::GetDirectories($dir)
+            } catch {
+                if ($inModules) { $map[$prefix] = "UNREADABLE-FOLDER" }
+                continue
+            }
+            foreach ($file in $files) {
+                $name = [System.IO.Path]::GetFileName($file)
+                if ($inModules -or ($VerificationInputConfigNames -icontains $name)) { $map[$prefix + $name] = Get-VerificationInputHash -Sha $sha -Path $file }
+            }
+            # The folder's name as reached (through a link, the link's name).
+            $here = if ($rel -eq "") { "" } else { $rel.Substring($rel.LastIndexOf('/') + 1) }
+            foreach ($sub in $dirs) {
+                $name = [System.IO.Path]::GetFileName($sub)
+                if ($name -ieq ".git") { continue }
+                if ($inModules -and $here -ieq "node_modules" -and ($VerificationInputSkippedCaches -icontains $name)) { continue }
+                $subInModules = ($inModules -or $name -ieq "node_modules")
+                $attributes = [System.IO.FileAttributes]::Normal
+                try { $attributes = [System.IO.File]::GetAttributes($sub) } catch { }
+                if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    if ($subInModules) {
+                        $link = Resolve-VerificationInputLink -Path $sub
+                        $map["$prefix$name/"] = "LINK " + $link.Text
+                        # v3.20.2 (review fix): a link to the project folder itself or to a folder
+                        # that holds the link loops back into the project; files reached that way
+                        # (a .bin at the root) would escape the walk, so it is a hold by itself.
+                        $subPlain = if ($sub.StartsWith('\\?\')) { $sub.Substring(4) } else { $sub }
+                        $loops = ($link.Full -ne "" -and (($link.Full.Equals($plainRoot, $pathComparison)) -or $subPlain.StartsWith($link.Full + [System.IO.Path]::DirectorySeparatorChar, $pathComparison)))
+                        if ($loops) { $map["$prefix$name/"] = "LOOP " + $link.Text; continue }
+                        $inside = ($link.Full -ne "" -and $link.Full.StartsWith($plainRoot + [System.IO.Path]::DirectorySeparatorChar, $pathComparison))
+                        if ($inside -and [System.IO.Directory]::Exists($link.Full) -and $visited.Add($link.Full)) {
+                            $next = if ($onWindows) { '\\?\' + $link.Full } else { $link.Full }
+                            $stack.Push([object[]]@($next, "$prefix$name", $true))
+                        }
+                    }
+                    continue
+                }
+                $stack.Push([object[]]@($sub, "$prefix$name", $subInModules))
+            }
+        }
+        $outside = [ordered]@{}
+        $homeDir = if ($env:USERPROFILE) { $env:USERPROFILE } else { $env:HOME }
+        if ($homeDir) { $outside["~/.npmrc"] = Join-Path $homeDir ".npmrc" }
+        if ($env:OS -eq "Windows_NT") {
+            if ($env:APPDATA) { $outside["<npm global>/etc/npmrc"] = Join-Path $env:APPDATA "npm\etc\npmrc" }
+        } else {
+            $outside["/usr/local/etc/npmrc"] = "/usr/local/etc/npmrc"
+            $outside["/etc/npmrc"] = "/etc/npmrc"
+        }
+        foreach ($label in @($outside.Keys)) {
+            if (Test-Path -LiteralPath $outside[$label] -PathType Leaf) { $map[$label] = Get-VerificationInputHash -Sha $sha -Path $outside[$label] }
+        }
+    } finally {
+        $sha.Dispose()
+    }
+    # One object, not its entries.
+    return ,$map
+}
+
+# The first path, in ordinal order, whose hash differs (added, removed or changed); "" if none.
+function Get-VerificationInputChange {
+    param([object]$Before, [object]$After)
+    $keys = [System.Collections.Generic.SortedSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($k in @($Before.Keys)) { [void]$keys.Add([string]$k) }
+    foreach ($k in @($After.Keys)) { [void]$keys.Add([string]$k) }
+    foreach ($k in $keys) {
+        $b = if ($Before.ContainsKey($k)) { [string]$Before[$k] } else { $null }
+        $a = if ($After.ContainsKey($k)) { [string]$After[$k] } else { $null }
+        if ($b -cne $a) { return $k }
+    }
+    return ""
+}
+
+# The hold text for an Implementer turn, or "" when the task was not quick before it ($null
+# fingerprint) or the turn changed none of these files.
+function Get-QuickHoldAfterTurn {
+    param([object]$Before)
+    if ($null -eq $Before) { return "" }
+    $after = Get-VerificationInputFingerprint
+    foreach ($key in @($after.Keys)) {
+        if (([string]$after[$key]).StartsWith("LOOP ")) { return "a node_modules link loops back into the project: $key" }
+    }
+    $changed = Get-VerificationInputChange -Before $Before -After $after
+    if ($changed -eq "") { return "" }
+    return "$QuickHoldPrefix$changed"
+}
+
+# v3.20.2 (review fix): everything the harness does after an Implementer turn, each step in
+# its own try and each one reporting success, so a step that fails cannot skip the ones after
+# it. The protocol restore (with .git and the hold files), the Verifier record, the
+# fingerprint of what the Verifier runs and the Status repair all run. A failed restore, a
+# changed .git, a record that could not be cleared, a Status that could not be repaired or
+# processes that could not be held in a job object is an integrity hold (every level); a quick
+# turn whose files could not be fingerprinted gets a Quick Hold. Either stops the command.
+function Complete-ImplementerTurnBoundary {
+    param([string]$CommandLabel, [System.Collections.IDictionary]$Snapshot, [string]$PreState, [string]$PreWaitingFor, [string[]]$PreCarried = @(), [string]$PreEffective, [string[]]$PreStatus = $null, [object]$PreInputs = $null)
+    $integrity = [System.Collections.Generic.List[string]]::new()
+    $dependency = [System.Collections.Generic.List[string]]::new()
+    $restored = @()
+    Stop-SurvivingTurnProcess
+    try {
+        if ($env:HANDOFF_TEST_BOUNDARY_FAIL -eq "restore") { throw "HANDOFF_TEST_BOUNDARY_FAIL: the restore was made to fail" }
+        $restored = @(Restore-ProtocolSnapshot -Snapshot $Snapshot -Owned @("AI_HANDOFF.md") -CommandLabel $CommandLabel -TurnLabel "Implementer")
+    } catch { $integrity.Add("the protocol files could not be put back ($($_.Exception.Message))") }
+    foreach ($bad in @(@($restored) | Where-Object { $_ -match 'COULD NOT BE PUT BACK|INTEGRITY FAILURE' })) { $integrity.Add("a protocol file could not be put back: $bad") }
+    try {
+        if (-not (Remove-VerifyRecord)) { $integrity.Add("$VerifyRecordName could not be removed after the turn") }
+    } catch { $integrity.Add("$VerifyRecordName could not be removed after the turn ($($_.Exception.Message))") }
+    if ([string]$script:TurnContainment -ne "") { $integrity.Add([string]$script:TurnContainment) }
+    if ($null -ne $PreInputs -and [string]$script:TurnUncontained -ne "") { $dependency.Add([string]$script:TurnUncontained) }
+    $quickHold = ""
+    try { $quickHold = Get-QuickHoldAfterTurn -Before $PreInputs } catch { $dependency.Add("the files the Verifier runs could not be fingerprinted ($($_.Exception.Message))") }
+    if ($integrity.Count -gt 0) { $quickHold = "${BoundaryHoldPrefix}: $($integrity[0])" }
+    elseif ($dependency.Count -gt 0) { $quickHold = "${BoundaryHoldPrefix}: $($dependency[0])" }
+    try {
+        [void](Restore-AgentTurnBoundary -CommandLabel $CommandLabel -PreState $PreState -PreWaitingFor $PreWaitingFor -PreCarried $PreCarried -PreEffective $PreEffective -PreStatus $PreStatus -QuickHold $quickHold)
+    } catch { $integrity.Add("the Status could not be checked or repaired ($($_.Exception.Message))") }
+    if ($integrity.Count -eq 0 -and $dependency.Count -eq 0) { return }
+    $recorded = $true
+    if ($integrity.Count -gt 0) {
+        $recorded = Write-IntegrityHold -Reason "${BoundaryHoldPrefix} after the $CommandLabel turn: $($integrity[0])" -CommandLabel $CommandLabel
+    }
+    Write-Host ""
+    Write-Host "${CommandLabel}: BOUNDARY FAILURE - the harness could not finish the boundary of the Implementer turn:"
+    foreach ($failure in @($integrity) + @($dependency)) { Write-Host "  - $failure" }
+    if ($integrity.Count -gt 0) {
+        Write-Host "An integrity hold was written: review-apply, master-apply and every commit and release gate refuse, at any level, until you run the typed .\scripts\handoff.ps1 integrity-clear."
+        if (-not $recorded) { Write-Host "${CommandLabel}: FATAL - the integrity hold could not be written everywhere (see above)." }
+    } else {
+        Write-Host "A Quick Hold was written to the Status: the task is not quick until you clear it with the typed .\scripts\handoff.ps1 preset -Set quick."
+    }
+    Write-Host "Stop category: Protocol Repair - check the files named above by hand before any other command."
+    Write-Host ""
+    exit 6
+}
+
+function Invoke-QuickAfterImplementerTurn {
+    param([string]$CommandLabel, [string]$PreState, [string]$PreEffective = "")
+    if ($PreState -ne "READY_FOR_IMPLEMENTATION") { return $false }
+    # v3.20.2 (review fix): only a task that was quick before the turn started takes this path.
+    if ($PreEffective -ne "quick") { return $false }
+    $script:Lines = @(Get-Content -Encoding UTF8 -Path $HandoffFile)
+    $quickStatus = Read-HandoffState -Lines $script:Lines
+    $reviewerTool = Resolve-Actor -Role "Reviewer" -Binding $Binding
+    $atReview = ($quickStatus.State -eq "READY_FOR_REVIEW") -and ($quickStatus.WaitingFor -eq "Reviewer" -or $quickStatus.WaitingFor -eq $reviewerTool)
+    $atImplemented = ($quickStatus.State -eq "IMPLEMENTED") -and ($quickStatus.WaitingFor -eq "User")
+    if (-not ($atReview -or $atImplemented)) { return $false }
+    $quickPreset = Get-TaskPresetState -FromLines $script:Lines
+    if (-not $quickPreset.Ok -or $quickPreset.Effective -ne "quick") {
+        if ($quickPreset.Ok -and $quickPreset.QuickOverCap) {
+            Write-Host "Task Preset: $($quickPreset.Display): it goes to a normal review."
+        }
+        return $false
+    }
+    Write-Host ""
+    Write-Host "Task Preset:  $QuickDisplay"
+    Write-Host "Quick task: running the Verifier on the files this turn left (no Reviewer runs)..."
+    $script:CurrentTask = $quickStatus.CurrentTask
+    $quickVerification = Invoke-Verifier -WrittenBy "handoff.ps1 verify" -CheckNames $VerifierCheckOrder -Purpose "the quick task"
+    if (-not $quickVerification.Ok) { Write-Host "Verifier: not run - $($quickVerification.Error)" }
+    if ($atReview) {
+        $date = (Get-Date).ToString("yyyy-MM-dd")
+        $cur = @(Get-Content -Encoding UTF8 -Path $HandoffFile)
+        $statusBody = New-HandoffStatusBody -StateValue "IMPLEMENTED" -WaitingForValue "User" -UpdatedBy "Automation ($CommandLabel, quick: the Verifier ran after the Implementer turn)" -UpdatedAt $date -Task $quickStatus.CurrentTask -ProfileValue $quickStatus.ModelProfile -FromLines $cur
+        $quickResult = Set-HandoffSectionBody -Lines $cur -Heading "Status" -NewBody $statusBody
+        if (-not $quickResult.Ok) {
+            Write-Host "${CommandLabel}: AI_HANDOFF.md has no '## Status' section; the quick task was left at READY_FOR_REVIEW."
+            return $false
+        }
+        Set-Content -Path $HandoffFile -Value ($quickResult.Lines -join "`n") -Encoding utf8 -ErrorAction Stop
+    }
+    $script:Lines = @(Get-Content -Encoding UTF8 -Path $HandoffFile)
+    $quickFresh = Read-HandoffState -Lines $script:Lines
+    $script:State = $quickFresh.State
+    $script:WaitingFor = $quickFresh.WaitingFor
+    $script:CurrentTask = $quickFresh.CurrentTask
+    $quickLine = "Verifier: UNREADABLE - $VerifyRecordName is not a valid Verifier record. Run: handoff.ps1 verify"
+    try { $quickLine = Get-VerifierLine } catch { }
+    Write-Host $quickLine
+    Write-Host "State:        IMPLEMENTED / Waiting For: User"
+    if ((Get-VerifyRecordStatus).Status -eq "pass") {
+        Write-Host "Next:         you are the reviewer. Read the diff (git diff), then: .\scripts\handoff.ps1 commit-check"
+    } else {
+        Write-Host "Next:         the commit is refused until the Verifier passes on these bytes. Fix the failure, then: .\scripts\handoff.ps1 verify"
+    }
+    Write-Host "              For an independent review instead: .\scripts\handoff.ps1 preset -Set standard"
+    Write-Host (Get-StopCategoryLine -ForState "IMPLEMENTED" -ActorTool "User")
+    return $true
+}
+
 function Invoke-Cycle {
     param([string]$CommandLabel = "cycle")
 
@@ -11558,10 +13517,26 @@ function Invoke-Cycle {
     Write-Host ""
 
     $preTurnState = $State
+    # v3.20.2 (review fix): the level as it was before the agent ran.
+    $preTurnCarried = @(Get-CarriedStatusLines)
+    $preTurnWaitingFor = $WaitingFor
+    $preTurnPreset = Get-TaskPresetState
+    $preTurnEffective = if ($preTurnPreset.Ok) { $preTurnPreset.Effective } else { "invalid" }
+    # v3.20.2 (review fix): the files the Verifier runs that git does not see, on a quick task.
+    $preTurnInputs = $null
+    if ($preTurnEffective -eq "quick") { $preTurnInputs = Get-VerificationInputFingerprint }
     $roleFileBefore = Get-RoleFileHash
-    $claudeExit = Invoke-ImplementerTurn
-    Clear-VerifyRecordAfterImplementerTurn -CommandLabel $CommandLabel
-    Assert-RoleFileUnchanged -Before $roleFileBefore -CommandLabel $CommandLabel
+    $preTurnStatusLines = @(Get-SectionLines -Lines $Lines -Heading "Status")
+    $protocolBefore = Save-ProtocolSnapshot
+    $roleFileAfter = $roleFileBefore
+    # v3.20.2 (review fix): the boundary runs in finally, so a turn that throws is still undone.
+    try {
+        $claudeExit = Invoke-ImplementerTurn
+    } finally {
+        try { $roleFileAfter = Get-RoleFileHash } catch { $roleFileAfter = "" }
+        Complete-ImplementerTurnBoundary -CommandLabel $CommandLabel -Snapshot $protocolBefore -PreState $preTurnState -PreWaitingFor $preTurnWaitingFor -PreCarried $preTurnCarried -PreEffective $preTurnEffective -PreStatus $preTurnStatusLines -PreInputs $preTurnInputs
+    }
+    Assert-RoleFileUnchanged -Before $roleFileBefore -After $roleFileAfter -CommandLabel $CommandLabel
     Invoke-CredentialLeakGate -CommandLabel $CommandLabel
     $investigationBoundary = Get-InvestigationSourceBoundary -PreState $preTurnState
     if (-not $investigationBoundary.Ok) {
@@ -11610,6 +13585,14 @@ function Invoke-Cycle {
             Write-Host "$CommandLabel stops here."
             Write-Host ""
             exit 6
+        }
+
+        # v3.20.2: a quick task goes to the Verifier and the user, not to a Reviewer.
+        if (Invoke-QuickAfterImplementerTurn -CommandLabel $CommandLabel -PreState $preTurnState -PreEffective $preTurnEffective) {
+            try { Invoke-Next -Silent $true } catch { Write-Host "Failed to refresh NEXT_TURN.md: $_" }
+            Write-Host "$CommandLabel stops here - one Implementer turn per invocation."
+            Write-Host ""
+            exit 0
         }
 
         # Refresh NEXT_TURN.md with the updated state. Fail closed: do not print
@@ -12147,11 +14130,27 @@ function Invoke-Loop {
         $turnsRun    = $turnNo
 
         $preImplementerState = $script:State
+        # v3.20.2 (review fix): the level as it was before the agent ran.
+        $loopPreCarried = @(Get-CarriedStatusLines -FromLines $script:Lines)
+        $loopPreWaitingFor = $script:WaitingFor
+        $loopPrePreset = Get-TaskPresetState -FromLines $script:Lines
+        $loopPreEffective = if ($loopPrePreset.Ok) { $loopPrePreset.Effective } else { "invalid" }
+        # v3.20.2 (review fix): the files the Verifier runs that git does not see, on a quick task.
+        $loopPreInputs = $null
+        if ($loopPreEffective -eq "quick") { $loopPreInputs = Get-VerificationInputFingerprint }
         $roleFileBefore = Get-RoleFileHash
-        $claudeExit = Invoke-ImplementerTurn
-        Clear-VerifyRecordAfterImplementerTurn -CommandLabel "loop"
+        $loopPreStatusLines = @(Get-SectionLines -Lines $script:Lines -Heading "Status")
+        $protocolBefore = Save-ProtocolSnapshot
+        $roleFileAfter = $roleFileBefore
+        # v3.20.2 (review fix): the boundary runs in finally, so a turn that throws is still undone.
+        try {
+            $claudeExit = Invoke-ImplementerTurn
+        } finally {
+            try { $roleFileAfter = Get-RoleFileHash } catch { $roleFileAfter = "" }
+            Complete-ImplementerTurnBoundary -CommandLabel "loop" -Snapshot $protocolBefore -PreState $preImplementerState -PreWaitingFor $loopPreWaitingFor -PreCarried $loopPreCarried -PreEffective $loopPreEffective -PreStatus $loopPreStatusLines -PreInputs $loopPreInputs
+        }
         Write-LoopLog "turn=$turnNo claudeExit=$claudeExit authorizedSoFar=$authorized"
-        Assert-RoleFileUnchanged -Before $roleFileBefore -CommandLabel "loop"
+        Assert-RoleFileUnchanged -Before $roleFileBefore -After $roleFileAfter -CommandLabel "loop"
         Invoke-CredentialLeakGate -CommandLabel "loop"
 
         $investigationBoundary = Get-InvestigationSourceBoundary -PreState $preImplementerState
@@ -12260,6 +14259,12 @@ function Invoke-Loop {
             Write-Host ""
             exit 6
         }
+
+        # v3.20.2: a quick task goes to the Verifier and the user, not to a Reviewer. The next
+        # iteration reads IMPLEMENTED / Waiting For: User and stops there.
+        if (Invoke-QuickAfterImplementerTurn -CommandLabel "loop" -PreState $preImplementerState -PreEffective $loopPreEffective) {
+            Write-LoopLog "turn=$turnNo quick=verified-after-implementer state=IMPLEMENTED"
+        }
     }
 }
 
@@ -12327,6 +14332,7 @@ switch ($Command) {
     "master-apply" { Invoke-MasterApply }
     "verify"       { Invoke-Verify }
     "preset"       { Invoke-Preset }
+    "integrity-clear" { Invoke-IntegrityClear }
     "cycle"        { Invoke-Cycle }
     "run-next"     { Invoke-Cycle -CommandLabel "run-next" }
     "loop"         { Invoke-Loop }
@@ -12364,7 +14370,8 @@ switch ($Command) {
             Write-Host "  master-run [-TimeoutSeconds N] [-CodexModel M] [-CodexEffort E] [-AllowModelEscalation] [-Yes]  Run a read-only Master analysis and capture its route."
             Write-Host "  master-apply [-Yes]       Apply the captured Master route to AI_HANDOFF.md."
             Write-Host "  verify [-TimeoutSeconds N]  Run the project's checks and record the result in VERIFY_LAST.json. Reports; does not block."
-            Write-Host "  preset [-Set <standard|critical>] [-Yes]  Show or set the task's depth level; critical needs two reviews."
+            Write-Host "  preset [-Set <standard|critical|quick>] [-Yes]  Show or set the task's depth level; critical needs two reviews, quick none (you review)."
+            Write-Host "  integrity-clear           Lift the integrity hold after you checked the protocol files yourself. Checks they can be written and the Status; restores nothing. Typed by you; no -Yes."
             Write-Host "  commit-check [-Message `"<msg>`"]  Dry-run the guarded commit plan. Never mutates git."
             Write-Host "  commit-approved -Message `"<msg>`" -Authorize `"I_AUTHORIZE_COMMIT`"  Create the approved local commit. No push, tag or release."
             Write-Host "  release-check -Version vX.Y.Z  Dry-run the guarded release plan. Never mutates git."

@@ -76,6 +76,7 @@ Use `work` whenever you do not know the next step.
 Use `verify` to run the project's checks and record the result (since v3.20.0).
 
 Use `preset` to see the task's depth level, and `preset -Set critical` to raise it (since v3.20.1).
+Use `preset -Set quick` for a small task you will review yourself; it asks you to type `quick` (since v3.20.2).
 
 ## Automation Boundary
 
@@ -126,6 +127,20 @@ This project is designed for supervised human-in-the-loop use, not full unattend
   the level (`TASK_PRESET:`), only ever upward; the user sets it with `preset -Set` or the
   roles window. A broken line (two lines, an unknown value) makes review, commit and
   release refuse.
+- A small task can skip the review, by the user's choice only (since v3.20.2). The level
+  `quick` means the Implementer, then the Verifier, then the user, with no Reviewer. It
+  applies to at most 5 changed files and never to a sensitive task; the Master can only
+  suggest it, `preset -Set quick` asks the user to type `quick`, and a level, an
+  authorization or an end state an agent turn changed is put back after the turn. `commit-approved` and `release` run the checks again
+  and go on only on that PASS and the user's token. An agent turn on a quick task that
+  changes what the checks run without showing in git (a file under `node_modules`, an
+  ignored `.npmrc`) leaves a Quick Hold: the task is standard until the user reinstalls
+  the dependencies and sets quick again. If the harness cannot finish the boundary of any
+  agent turn (put the protocol files back, clean its capture, hold its processes in a job),
+  it writes an integrity hold: no review or Master capture is applied and nothing is
+  committed or released, at any level. The user checks and restores the files with git, then
+  runs the typed `integrity-clear`, which only checks they can be written and the Status is
+  sound before it removes the hold.
 - Checks are run by the harness, not claimed by an agent (since v3.20.0). `handoff.ps1 verify`
   runs the project's `typecheck`, `test` and `build` scripts from `package.json` (or this
   repository's protocol suite), decides by exit code (the suite also needs a `Results` line

@@ -45,7 +45,7 @@ After setup, review and commit the installed project-local files. Include
 
 ```powershell
 git add .agents .ai .claude scripts .gitignore COMMANDS.md skills-lock.json
-git commit -m "Install codex-claude-handoff v3.20.1"
+git commit -m "Install codex-claude-handoff v3.20.2"
 ```
 
 ## Windows alternative: install the pinned release
@@ -54,7 +54,7 @@ Open PowerShell in the project folder and paste this one command. The installer
 uses the current folder automatically; do not enter or edit a project path:
 
 ```powershell
-$setup = Join-Path $env:TEMP "codex-claude-handoff-setup.ps1"; Invoke-WebRequest "https://raw.githubusercontent.com/siglernir-ai/codex-claude-handoff/v3.20.1/bootstrap.ps1" -OutFile $setup; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setup
+$setup = Join-Path $env:TEMP "codex-claude-handoff-setup.ps1"; Invoke-WebRequest "https://raw.githubusercontent.com/siglernir-ai/codex-claude-handoff/v3.20.2/bootstrap.ps1" -OutFile $setup; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setup
 ```
 
 The default install is **opt-in**. It does not add root `AGENTS.md` or `CLAUDE.md`
@@ -89,7 +89,7 @@ Commit the installed project-local files before starting real work:
 
 ```powershell
 git add .agents .ai .claude scripts .gitignore COMMANDS.md
-git commit -m "Install codex-claude-handoff v3.20.1"
+git commit -m "Install codex-claude-handoff v3.20.2"
 ```
 
 Check the installation:
@@ -149,6 +149,12 @@ and the commit waits for both. `work` and `status` show the level and why. Raise
 other task to `critical` with `.\scripts\handoff.ps1 preset -Set critical`, or with the
 `change` button in the roles window.
 
+For a small change you will check yourself, `.\scripts\handoff.ps1 preset -Set quick`
+(since v3.20.2): at most 5 changed files and never a sensitive one. No Reviewer runs; after
+the Implementer, the Verifier runs, and you read the diff and commit; `commit-approved`
+runs the checks again and commits only if they pass. The command asks you to type `quick`
+and refuses `-Yes`, so an agent cannot set it for you in the usual way.
+
 ## Optional: switch roles
 
 Since v3.15.0 one validated command changes a role and records the swap:
@@ -206,13 +212,13 @@ Users who prefer to inspect the package before running it can clone the tag and 
 the local installer:
 
 ```powershell
-git clone --branch v3.20.1 --single-branch https://github.com/siglernir-ai/codex-claude-handoff.git C:\Tools\codex-claude-handoff
+git clone --branch v3.20.2 --single-branch https://github.com/siglernir-ai/codex-claude-handoff.git C:\Tools\codex-claude-handoff
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Tools\codex-claude-handoff\install.ps1 -Project C:\Projects\MY_PROJECT
 ```
 
 ## skills.sh / skills CLI
 
-v3.20.1 packages a self-contained public beta Skill. From a clean Git project, run:
+v3.20.2 packages a self-contained public beta Skill. From a clean Git project, run:
 
 ```powershell
 npx skills add siglernir-ai/codex-claude-handoff --skill codex-claude-handoff --copy

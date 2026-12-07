@@ -44,7 +44,8 @@ Turns the tool runs for you:
 Review and Master captures:
 
 - `verify [-TimeoutSeconds N]` - run the project's checks and record the result in VERIFY_LAST.json; it reports, it does not block.
-- `preset [-Set <standard|critical>] [-Yes]` - show or set the task's depth level; a critical task needs two reviews, code then security.
+- `preset [-Set <standard|critical|quick>] [-Yes]` - show or set the task's depth level; a critical task needs two reviews, code then security; a quick task (at most 5 files, never a sensitive one) has none: the Verifier runs and you review and commit. Only you set quick: it asks you to type `quick` and refuses `-Yes`.
+- `integrity-clear` - lifts the integrity hold that blocks every apply and commit after a turn the harness could not finish. It restores nothing: you check and restore the protocol files first (`git status`, `git diff`); it checks they can be written and the Status is sound, then removes the hold. Only you run it: it asks you to type `clear` and refuses `-Yes`.
 - `review-check` - dry-run the Reviewer capture plan.
 - `review-run [-TimeoutSeconds N] [-CodexModel M] [-CodexEffort E] [-AllowModelEscalation] [-Yes]` - run a read-only review and capture its verdict.
 - `review-apply [-Yes]` - apply the captured verdict to AI_HANDOFF.md.

@@ -266,7 +266,7 @@ elif [ "$STATE" = "IMPLEMENTED" ]; then
     echo "=== Next Action ==="
     echo "Actor:  User"
     echo "Action: Review the work. Commit if satisfied, or ask the Reviewer to review first."
-    echo "Commit: ALLOWED - no Reviewer review was required for this task."
+    echo "Commit: only a quick task commits from IMPLEMENTED, after a Verifier PASS for these bytes (handoff.ps1 commit-check); any other task needs its review first."
     echo "Stop:   User Release Authorization - approve the release; running the commit is an Operator Manual Action."
     ACTION_LINE="Review the work. Commit if satisfied, or ask the Reviewer to review first."
     AFTER_LINE="No handoff update required. Commit only the files listed under Changed Files."

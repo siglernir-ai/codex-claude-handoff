@@ -241,6 +241,22 @@ function New-ReviewHandoff {
 "@
 }
 
+# v3.20.2: review-apply and master-apply apply only a capture bound to a harness record of the
+# run that wrote it. A fixture that stands in for that run writes the record the harness would.
+function Get-FixtureFileHash { param([string]$Path) if (Test-Path -LiteralPath $Path -PathType Leaf) { return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant() } return "MISSING" }
+function Add-FixtureReviewRecord {
+    param([string]$Dir, [string]$Task, [string[]]$Files = @("scripts/handoff.ps1"), [string]$Kind = "code", [string]$Reviewer = "Codex", [string]$Implementer = "Claude Code", [string]$LastName = "REVIEW_LAST.md", [string]$JsonlName = "REVIEW.jsonl")
+    $entries = @()
+    foreach ($f in $Files) { $entries += [ordered]@{ path = $f; sha256 = (Get-FixtureFileHash -Path (Join-Path $Dir $f)) } }
+    $record = [ordered]@{ handoffReviewEvidence = 1; writtenBy = "handoff.ps1 review-run"; kind = $Kind; task = $Task; reviewer = $Reviewer; implementer = $Implementer; capture = (Get-FixtureFileHash -Path (Join-Path $Dir $LastName)); files = @($entries); writtenUtc = "2026-01-01T00:00:00Z" }
+    Add-Content -LiteralPath (Join-Path $Dir $JsonlName) -Value ($record | ConvertTo-Json -Compress -Depth 6) -Encoding utf8
+}
+function Add-FixtureMasterRecord {
+    param([string]$Dir, [string]$Task, [string]$LastName = "MASTER_LAST.md", [string]$JsonlName = "MASTER.jsonl")
+    $record = [ordered]@{ handoffMasterEvidence = 1; writtenBy = "handoff.ps1 master-run"; task = $Task; capture = (Get-FixtureFileHash -Path (Join-Path $Dir $LastName)); writtenUtc = "2026-01-01T00:00:00Z" }
+    Add-Content -LiteralPath (Join-Path $Dir $JsonlName) -Value ($record | ConvertTo-Json -Compress) -Encoding utf8
+}
+
 # Build a disposable review-apply fixture: clean git baseline, the reviewed file
 # (scripts/handoff.ps1) untracked so scope matches Changed Files, and optionally a
 # captured verdict file (REVIEW_LAST.md). Returns the fixture dir path.
@@ -253,7 +269,8 @@ function New-ReviewApplyFixture {
         [string]$Roles = $DefaultRoles,
         [string]$ReviewerActor = "Codex",
         [switch]$AddExtraUntracked,
-        [switch]$NoCapture
+        [switch]$NoCapture,
+        [switch]$NoRecord
     )
     $handoff = New-ReviewHandoff -State $State -WaitingFor $WaitingFor -CurrentTask $CurrentTask
     if ($ReviewerActor -ne "Codex") { $handoff = $handoff -replace "- Reviewer: Codex", "- Reviewer: $ReviewerActor" }
@@ -263,6 +280,7 @@ function New-ReviewApplyFixture {
     Set-Content -Path (Join-Path $fx "scripts/handoff.ps1") -Value "# fixture" -Encoding utf8
     if ($AddExtraUntracked) { Set-Content -Path (Join-Path $fx "EXTRA_FILE.txt") -Value "extra" -Encoding utf8 }
     if (-not $NoCapture) { Set-Content -Path (Join-Path $fx "REVIEW_LAST.md") -Value $Capture -Encoding utf8 }
+    if (-not $NoCapture -and -not $NoRecord) { Add-FixtureReviewRecord -Dir $fx -Task $CurrentTask -Reviewer $ReviewerActor }
     return $fx
 }
 
@@ -275,7 +293,8 @@ function New-MasterApplyFixture {
         [string]$State = "NEEDS_ANALYSIS",
         [string]$WaitingFor = "Master",
         [string]$Roles = $DefaultRoles,
-        [switch]$NoCapture
+        [switch]$NoCapture,
+        [switch]$NoRecord
     )
     $handoff = New-Handoff -State $State -WaitingFor $WaitingFor -CurrentTask $CurrentTask -Extra @"
 
@@ -287,6 +306,7 @@ function New-MasterApplyFixture {
     $fx = New-Fixture -Files @{ "AI_HANDOFF.md" = $handoff; ".ai/roles/ROLE_ASSIGNMENT.md" = $Roles } -InitGit
     Initialize-FixtureGitBaseline -Dir $fx
     if (-not $NoCapture) { Set-Content -Path (Join-Path $fx "MASTER_LAST.md") -Value $Capture -Encoding utf8 }
+    if (-not $NoCapture -and -not $NoRecord) { Add-FixtureMasterRecord -Dir $fx -Task $CurrentTask }
     return $fx
 }
 
@@ -1795,8 +1815,12 @@ $fakeModelEcho = Join-Path $FixtureRoot "fake-codex-model-echo.cmd"
 if "%~2"=="--help" goto done
 findstr "^" > NUL
 echo %* > FAKE_ARGV.txt
-echo MASTER_RECOMMENDATION: READY_FOR_IMPLEMENTATION> MASTER_LAST.md
+rem v3.20.2: a turn writes only its own capture; anything else is put back and refused.
+findstr /C:"MASTER_LAST.md" FAKE_ARGV.txt >NUL && goto master
 echo VERDICT: APPROVED model-routing> REVIEW_LAST.md
+goto done
+:master
+echo MASTER_RECOMMENDATION: READY_FOR_IMPLEMENTATION> MASTER_LAST.md
 :done
 '@ | Set-Content -Path $fakeModelEcho -Encoding ascii
 $prevCodexCli = $env:CODEX_CLI
@@ -3121,7 +3145,7 @@ $tpOutside = @($tpStateWriters | Where-Object { ($tpBuilder.Count -ne 1) -or ($_
 Check "only New-HandoffStatusBody writes a '- State: ' line: no Status writer bypasses the builder" (($tpBuilder.Count -eq 1) -and ($tpStateWriters.Count -ge 1) -and ($tpOutside.Count -eq 0)) "outside lines: $($tpOutside -join ', ')"
 $tpStatusCalls = @([regex]::Matches($tpSrc, 'Set-HandoffSectionBody -Lines \S+\s+-Heading "Status"\s+-NewBody (\$\w+)'))
 $tpStatusAssign = @([regex]::Matches($tpSrc, '(?m)^\s*\$statusBody = (.+)$') | ForEach-Object { $_.Groups[1].Value })
-Check "every Status rewrite passes the builder's body, and every such body comes from the builder" (($tpStatusCalls.Count -eq 5) -and (@($tpStatusCalls | Where-Object { $_.Groups[1].Value -ne '$statusBody' }).Count -eq 0) -and ($tpStatusAssign.Count -eq 5) -and (@($tpStatusAssign | Where-Object { $_ -notmatch '^New-HandoffStatusBody ' }).Count -eq 0)) "calls=$($tpStatusCalls.Count) assigns=$($tpStatusAssign -join ' | ')"
+Check "every Status rewrite passes the builder's body, and every such body comes from the builder" (($tpStatusCalls.Count -eq 7) -and (@($tpStatusCalls | Where-Object { $_.Groups[1].Value -ne '$statusBody' }).Count -eq 0) -and ($tpStatusAssign.Count -eq 7) -and (@($tpStatusAssign | Where-Object { $_ -notmatch '^New-HandoffStatusBody ' }).Count -eq 0)) "calls=$($tpStatusCalls.Count) assigns=$($tpStatusAssign -join ' | ')"
 $tpHeredocStatus = @()
 for ($i = 0; $i -lt $tpSrcLines.Count - 1; $i++) { if ($tpSrcLines[$i] -ceq "## Status") { $tpHeredocStatus += $tpSrcLines[$i + 1] } }
 Check "each here-string that writes a whole handoff takes its Status section from the builder" (($tpHeredocStatus.Count -eq 2) -and (@($tpHeredocStatus | Where-Object { ($_ -notmatch '^\$(\w+)$') -or ($tpSrc -notmatch ('\$' + $Matches[1] + ' = \(New-HandoffStatusBody ')) }).Count -eq 0)) ($tpHeredocStatus -join " | ")
@@ -3224,7 +3248,7 @@ $r = Invoke-TpHandoff -WorkDir $tpStd -Arguments @("preset")
 Check "preset with no -Set shows the level, says no line is standard, and exits 0" (($r.Code -eq 0) -and ($r.Out -match "(?m)^Task Preset: standard\r?$") -and ($r.Out -match "no line \(standard\)")) "code=$($r.Code) $($r.Out)"
 $tpHash = Get-TpHash -Dir $tpStd -Rel "AI_HANDOFF.md"
 $r = Invoke-TpHandoff -WorkDir $tpStd -Arguments @("preset", "-Set", "urgent", "-Yes")
-Check "preset -Set refuses a value it does not know and changes nothing" (($r.Code -eq 1) -and ($r.Out -match "-Set must be standard or critical") -and ((Get-TpHash -Dir $tpStd -Rel "AI_HANDOFF.md") -eq $tpHash)) "code=$($r.Code) $($r.Out)"
+Check "preset -Set refuses a value it does not know and changes nothing" (($r.Code -eq 1) -and ($r.Out -match "-Set must be standard, critical or quick") -and ((Get-TpHash -Dir $tpStd -Rel "AI_HANDOFF.md") -eq $tpHash)) "code=$($r.Code) $($r.Out)"
 $r = Invoke-TpHandoff -WorkDir $tpStd -Arguments @("preset", "-Set", "critical", "-Yes")
 $tpStatusText = Get-TpStatus -Dir $tpStd
 Check "preset -Set critical writes one Task Preset line, keeps the authorization and the state" (($r.Code -eq 0) -and ($r.Out -match "preset: applied") -and ($tpStatusText -match "(?m)^- Task Preset: critical\r?$") -and ($tpStatusText -match "(?m)^- Authorized Operations: none\r?$") -and ($tpStatusText -match "(?m)^- State: READY_FOR_IMPLEMENTATION\r?$") -and ($tpStatusText -match "(?m)^- Current Task: tp critical task\r?$")) "code=$($r.Code) $($r.Out) [$tpStatusText]"
@@ -3241,11 +3265,11 @@ Remove-Item -LiteralPath (Join-Path $tpRun "HANDOFF_RUN.json") -Force -ErrorActi
 # --- A broken declaration refuses review, commit and release ---
 $tpDup = New-TpFixture -Handoff (New-TpHandoff -ChangedFiles "- src/app.js" -StatusExtra "- Task Preset: standard`n- Task Preset: standard") -Files @("src/app.js")
 $r = Invoke-TpHandoff -WorkDir $tpDup -Arguments @("review-check") -Env @{ CODEX_CLI = $tpFakeCodex }
-Check "two Task Preset lines make review-check refuse and name the fix" (($r.Code -eq 1) -and ($r.Out -match "declares 'Task Preset:' 2 times") -and ($r.Out -match "preset -Set <standard\|critical>")) "code=$($r.Code) $($r.Out)"
+Check "two Task Preset lines make review-check refuse and name the fix" (($r.Code -eq 1) -and ($r.Out -match "declares 'Task Preset:' 2 times") -and ($r.Out -match "preset -Set <standard\|critical\|quick>")) "code=$($r.Code) $($r.Out)"
 $tpBad = New-TpFixture -Handoff (New-TpHandoff -ChangedFiles "- src/app.js" -StatusExtra "- Task Preset: urgent") -Files @("src/app.js")
 $tpPrompt = New-TpPromptPath
 $r = Invoke-TpHandoff -WorkDir $tpBad -Arguments @("review-run", "-Yes") -Env (Get-TpEnv -Prompt $tpPrompt)
-Check "an unknown Task Preset value makes review-run refuse before any Reviewer runs" (($r.Code -eq 1) -and ($r.Out -match "The value must be standard or critical") -and (-not (Test-Path -LiteralPath $tpPrompt))) "code=$($r.Code) $($r.Out)"
+Check "an unknown Task Preset value makes review-run refuse before any Reviewer runs" (($r.Code -eq 1) -and ($r.Out -match "The value must be standard, critical or quick") -and (-not (Test-Path -LiteralPath $tpPrompt))) "code=$($r.Code) $($r.Out)"
 $tpDupDone = New-TpFixture -Handoff (New-TpHandoff -State "REVIEW_DONE" -WaitingFor "User" -ChangedFiles "- src/app.js" -StatusExtra "- Task Preset: critical`n- Task Preset: critical") -Files @("src/app.js")
 $r = Invoke-TpHandoff -WorkDir $tpDupDone -Arguments @("commit-check")
 Check "two Task Preset lines make commit-check refuse" (($r.Code -eq 1) -and ($r.Out -match "Reason: AI_HANDOFF.md Status declares 'Task Preset:' 2 times")) "code=$($r.Code) $($r.Out)"
@@ -3377,11 +3401,11 @@ Check "master-apply never lowers a level the user raised, and keeps the authoriz
 $tpM3 = New-MasterApplyFixture -Capture ($tpMasterCap -replace "TASK_PRESET: critical", "TASK_PRESET: urgent") -CurrentTask "tp master task"
 $tpHash = Get-TpHash -Dir $tpM3 -Rel "AI_HANDOFF.md"
 $r = Invoke-TpHandoff -WorkDir $tpM3 -Arguments @("master-apply", "-Yes")
-Check "master-apply refuses a TASK_PRESET it does not know" (($r.Code -eq 1) -and ($r.Out -match "TASK_PRESET must be exactly standard or critical") -and ((Get-TpHash -Dir $tpM3 -Rel "AI_HANDOFF.md") -eq $tpHash)) "code=$($r.Code) $($r.Out)"
+Check "master-apply refuses a TASK_PRESET it does not know" (($r.Code -eq 1) -and ($r.Out -match "TASK_PRESET must be exactly standard, critical or quick") -and ((Get-TpHash -Dir $tpM3 -Rel "AI_HANDOFF.md") -eq $tpHash)) "code=$($r.Code) $($r.Out)"
 $tpM4 = New-MasterApplyFixture -Capture ($tpMasterCap -replace "TASK_PRESET: critical`n", "") -CurrentTask "tp master task"
 $r = Invoke-TpHandoff -WorkDir $tpM4 -Arguments @("master-apply", "-Yes")
 Check "a seven-line capture from before this version still applies, at standard" (($r.Code -eq 0) -and ((Get-TpStatus -Dir $tpM4) -notmatch "Task Preset")) "code=$($r.Code) $($r.Out)"
-Check "the Master prompt asks for eight lines, TASK_PRESET the seventh" (($tpSrc -match "End your reply with a recommendation block of EXACTLY eight lines") -and ($tpSrc -match [regex]::Escape("Line 7 must be 'TASK_PRESET: ' followed by exactly one of standard or critical.")) -and ($tpSrc -match [regex]::Escape("Line 8 must be 'REASON: '")))
+Check "the Master prompt asks for eight lines, TASK_PRESET the seventh" (($tpSrc -match "End your reply with a recommendation block of EXACTLY eight lines") -and ($tpSrc -match [regex]::Escape("Line 7 must be 'TASK_PRESET: ' followed by exactly one of standard, critical or quick.")) -and ($tpSrc -match [regex]::Escape("Line 8 must be 'REASON: '")))
 
 $tpTn = New-TpFixture -Handoff (New-TpHandoff -State "REVIEW_DONE" -WaitingFor "User" -ChangedFiles "- None yet" -StatusExtra "- Task Preset: critical`n- Authorized Operations: database") -Files @()
 $r = Invoke-TpHandoff -WorkDir $tpTn -Arguments @("task-next", "-NextTask", "tp the next task", "-Yes")
@@ -3447,7 +3471,7 @@ if ($tpOldOk) {
         }
         Check "a standard $($tpCase.Name) task: v3.20.0's exit codes for review-check, review-run, review-apply and commit-check" ($tpRes.old.Codes -eq $tpRes.new.Codes) "old=$($tpRes.old.Codes) new=$($tpRes.new.Codes)"
         Check "a standard $($tpCase.Name) task: v3.20.0's Reviewer prompt, byte for byte" (($tpRes.old.Prompt -ne "") -and ($tpRes.old.Prompt -ceq $tpRes.new.Prompt)) "old=[$($tpRes.old.Prompt)] new=[$($tpRes.new.Prompt)]"
-        Check "a standard $($tpCase.Name) task: v3.20.0's AI_HANDOFF.md after review-apply, and no security pass" (($tpRes.old.Handoff -ceq $tpRes.new.Handoff) -and (-not $tpRes.new.Security) -and ($tpRes.old.Jsonl -eq $tpRes.new.Jsonl)) "old=[$($tpRes.old.Handoff)] new=[$($tpRes.new.Handoff)]"
+        Check "a standard $($tpCase.Name) task: v3.20.0's AI_HANDOFF.md after review-apply, no security pass, and (v3.20.2) a harness record of the run" (($tpRes.old.Handoff -ceq $tpRes.new.Handoff) -and (-not $tpRes.new.Security) -and $tpRes.new.Jsonl) "old=[$($tpRes.old.Handoff)] new=[$($tpRes.new.Handoff)]"
     }
     $tpDoneCodes = @{}
     foreach ($tpWho in @("old", "new")) {
@@ -3468,7 +3492,1095 @@ if ($tpOldOk) {
 # --- Registered as local files, ignored, and documented ---
 Check "the security pass's captures are local coordination files in both shells" (($tpSrc -match '\$SecurityReviewJsonlName = "REVIEW_SECURITY\.jsonl"') -and ($tpSrc -match '\$LocalHandoffFiles = \$LocalHandoffFiles \+ @\(\$SecurityReviewJsonlName, \$SecurityReviewLastName\)') -and ((Get-Content -Raw -LiteralPath (Join-Path $RepoRoot "scripts/handoff.sh")) -match 'LOCAL_IGNORED="[^"]*REVIEW_SECURITY\.jsonl REVIEW_SECURITY_LAST\.md'))
 Check "the gitignore snippet and the repository ignore the security pass's captures" (((Get-Content -Raw -LiteralPath (Join-Path $RepoRoot "templates/gitignore-snippet.txt")) -match '(?m)^/REVIEW_SECURITY\.jsonl\r?$') -and ((Get-Content -Raw -LiteralPath (Join-Path $RepoRoot "templates/gitignore-snippet.txt")) -match '(?m)^/REVIEW_SECURITY_LAST\.md\r?$') -and ((Get-Content -Raw -LiteralPath (Join-Path $RepoRoot ".gitignore")) -match '(?m)^/REVIEW_SECURITY_LAST\.md\r?$'))
-Check "the usage text and COMMANDS.md name preset" (((Invoke-TpHandoff -WorkDir $tpStd -Arguments @("no-such-command")).Out -match "(?m)^  preset \[-Set <standard\|critical>\] \[-Yes\]  ") -and ([System.IO.File]::ReadAllText((Join-Path $RepoRoot "templates/COMMANDS.md")) -match [regex]::Escape("- ``preset [-Set <standard|critical>] [-Yes]``")))
+Check "the usage text and COMMANDS.md name preset" (((Invoke-TpHandoff -WorkDir $tpStd -Arguments @("no-such-command")).Out -match "(?m)^  preset \[-Set <standard\|critical\|quick>\] \[-Yes\]  ") -and ([System.IO.File]::ReadAllText((Join-Path $RepoRoot "templates/COMMANDS.md")) -match [regex]::Escape("- ``preset [-Set <standard|critical|quick>] [-Yes]``")))
+
+# --- v3.20.2: the quick level ---
+#
+# quick: the Implementer, then the Verifier, then the user's commit, with no Reviewer. Only
+# the user sets it, at most five changed files, never on a sensitive task, and the commit
+# needs the Verifier's PASS for exactly these bytes and the user's token.
+Write-Host "[4C-6] Task Preset: quick (v3.20.2)"
+
+$qkTask = "qk quick task"
+$qkNoScripts = '{"name":"fixture","private":true}'
+function New-QkFixture {
+    param([string]$State = "IMPLEMENTED", [string]$WaitingFor = "User", [string]$Preset = "quick", [string[]]$Files = @("src/app.js"), [string]$Package = $vfPassPackage, [string]$StatusExtra = "", [string]$ChangedFiles = "", [string]$Sub = "", [hashtable]$AddFiles = @{})
+    $extra = @()
+    if ($Preset -ne "") { $extra += "- Task Preset: $Preset" }
+    if ($StatusExtra -ne "") { $extra += $StatusExtra }
+    $cf = if ($ChangedFiles -ne "") { $ChangedFiles } else { (@($Files | ForEach-Object { "- $_" }) -join "`n") }
+    $h = New-TpHandoff -State $State -WaitingFor $WaitingFor -Task $qkTask -StatusExtra ($extra -join "`n") -ChangedFiles $cf
+    $prefix = if ($Sub -ne "") { "$Sub/" } else { "" }
+    $set = @{ "$($prefix)AI_HANDOFF.md" = $h; "$($prefix).ai/roles/ROLE_ASSIGNMENT.md" = $DefaultRoles }
+    if ($Package -ne "") { $set["$($prefix)package.json"] = $Package }
+    foreach ($k in $AddFiles.Keys) { $set["$prefix$k"] = $AddFiles[$k] }
+    $fx = New-Fixture -Files $set -InitGit
+    Initialize-FixtureGitBaseline -Dir $fx
+    $proj = if ($Sub -ne "") { Join-Path $fx $Sub } else { $fx }
+    foreach ($f in $Files) {
+        $target = Join-Path $proj $f
+        New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+        [System.IO.File]::WriteAllText($target, "// qk $f`r`n")
+    }
+    return $proj
+}
+function Get-QkCommits { param([string]$Dir) $n = (& git -C $Dir rev-list --count HEAD 2>$null | Out-String).Trim(); return $n }
+
+# --- The builder carries the line, and every shell shows it out loud ---
+if ($tpFns.Count -eq $tpWanted.Count) {
+    $qkBody = (New-HandoffStatusBody -StateValue "IMPLEMENTED" -WaitingForValue "User" -UpdatedBy "x" -UpdatedAt "d" -Task "t" -ProfileValue "auto" -FromLines @("# AI Handoff", "", "## Status", "- State: READY_FOR_REVIEW", "- Task Preset: quick", "- Authorized Operations: none"))
+    Check "the Status builder carries '- Task Preset: quick' verbatim" (($qkBody -contains "- Task Preset: quick") -and ($qkBody -contains "- Authorized Operations: none") -and ($qkBody -contains "- State: IMPLEMENTED")) ($qkBody -join "|")
+}
+$qkImpl = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Files @()  -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkImpl -Arguments @("status")
+Check "status shows quick out loud: 'quick - no independent review. You are the reviewer.'" (($r.Code -eq 0) -and ($r.Out -match "(?m)^Task Preset:  quick - no independent review\. You are the reviewer\.\r?$")) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $qkImpl -Arguments @("work")
+Check "work shows quick out loud" ($r.Out -match "(?m)^Task Preset:  quick - no independent review\. You are the reviewer\.\r?$") $r.Out
+$r = Invoke-TpHandoff -WorkDir $qkImpl -Arguments @("preset")
+Check "preset shows quick, its rule and the way back to a review" (($r.Code -eq 0) -and ($r.Out -match "(?m)^Task Preset: quick - no independent review") -and ($r.Out -match "no independent review\. The Implementer, then the Verifier, then you") -and ($r.Out -match "preset -Set standard")) "code=$($r.Code) $($r.Out)"
+$null = Invoke-TpHandoff -WorkDir $qkImpl -Arguments @("next")
+$qkNext = Get-TpText -Dir $qkImpl -Rel "NEXT_TURN.md"
+Check "NEXT_TURN.md tells the Implementer of a quick task to end at IMPLEMENTED" (($qkNext -match "(?m)^## Task Preset\r?$") -and ($qkNext -match "Task Preset: quick - no independent review") -and ($qkNext -match "set State: IMPLEMENTED and Waiting For: User")) $qkNext
+
+# --- More than five files: not quick; shown and gated as standard ---
+$qkSix = New-QkFixture -Files @("a1.js", "a2.js", "a3.js", "a4.js", "a5.js", "a6.js")
+$r = Invoke-TpHandoff -WorkDir $qkSix -Arguments @("status")
+Check "a quick task with 6 changed files is shown as 'standard (quick declared, 6 files > 5)'" ($r.Out -match "(?m)^Task Preset:  standard \(quick declared, 6 files > 5\)\r?$") $r.Out
+$null = Invoke-TpHandoff -WorkDir $qkSix -Arguments @("verify")
+$r = Invoke-TpHandoff -WorkDir $qkSix -Arguments @("commit-check")
+Check "over the cap, commit-check refuses IMPLEMENTED even with a Verifier PASS: it needs a normal review" (($r.Code -eq 1) -and ($r.Out -match "Verifier: PASS") -and ($r.Out -match "Reason: IMPLEMENTED is committed only on a quick task, and this task is standard \(quick declared, 6 files > 5\)")) "code=$($r.Code) $($r.Out)"
+$qkFive = New-QkFixture -Files @("a1.js", "a2.js", "a3.js", "a4.js", "a5.js")
+$r = Invoke-TpHandoff -WorkDir $qkFive -Arguments @("status")
+Check "five changed files are still quick" ($r.Out -match "(?m)^Task Preset:  quick - no independent review") $r.Out
+$qkSixUndeclared = New-QkFixture -Files @("a1.js", "a2.js", "a3.js", "a4.js", "a5.js", "a6.js") -ChangedFiles "- a1.js"
+$r = Invoke-TpHandoff -WorkDir $qkSixUndeclared -Arguments @("status")
+Check "files git status shows count toward the cap even when Changed Files does not declare them" ($r.Out -match "standard \(quick declared, 6 files > 5\)") $r.Out
+
+# --- A sensitive area: critical, and quick is refused ---
+$qkSens = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Files @("db/migrations/001.sql")
+$r = Invoke-TpHandoff -WorkDir $qkSens -Arguments @("status")
+Check "a declared quick task that touches a sensitive path is critical" ($r.Out -match "(?m)^Task Preset:  critical \(required: db/migrations/001\.sql\)\r?$") $r.Out
+$qkSensStd = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "" -Files @("src/billing.js")
+$qkHash = Get-TpHash -Dir $qkSensStd -Rel "AI_HANDOFF.md"
+$r = Invoke-TpHandoff -WorkDir $qkSensStd -Arguments @("preset", "-Set", "quick", "-Yes")
+Check "preset -Set quick is refused on a sensitive path and changes nothing" (($r.Code -eq 1) -and ($r.Out -match "preset: blocked") -and ($r.Out -match "quick never applies to it") -and ((Get-TpHash -Dir $qkSensStd -Rel "AI_HANDOFF.md") -eq $qkHash)) "code=$($r.Code) $($r.Out)"
+$qkDb = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "" -StatusExtra "- Authorized Operations: database"
+$qkHash = Get-TpHash -Dir $qkDb -Rel "AI_HANDOFF.md"
+$r = Invoke-TpHandoff -WorkDir $qkDb -Arguments @("preset", "-Set", "quick", "-Yes")
+Check "preset -Set quick is refused with 'Authorized Operations: database' and changes nothing" (($r.Code -eq 1) -and ($r.Out -match "Authorized Operations: database") -and ($r.Out -match "quick never applies to it") -and ((Get-TpHash -Dir $qkDb -Rel "AI_HANDOFF.md") -eq $qkHash)) "code=$($r.Code) $($r.Out)"
+$qkRun = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset ""
+$qkSelf = Get-Process -Id $PID
+[System.IO.File]::WriteAllText((Join-Path $qkRun "HANDOFF_RUN.json"), ('{"processId":' + $PID + ',"startTicks":' + $qkSelf.StartTime.ToUniversalTime().Ticks + ',"kind":"Implementer","startedUtc":"2026-01-01T00:00:00Z","budgetUsd":0,"timeoutSec":0}'), (New-Object System.Text.UTF8Encoding($false)))
+$qkHash = Get-TpHash -Dir $qkRun -Rel "AI_HANDOFF.md"
+$r = Invoke-TpHandoff -WorkDir $qkRun -Arguments @("preset", "-Set", "quick", "-Yes")
+Check "preset -Set quick is refused while a turn runs" (($r.Code -eq 1) -and ($r.Out -match "a turn is running") -and ((Get-TpHash -Dir $qkRun -Rel "AI_HANDOFF.md") -eq $qkHash)) "code=$($r.Code) $($r.Out)"
+Remove-Item -LiteralPath (Join-Path $qkRun "HANDOFF_RUN.json") -Force -ErrorAction SilentlyContinue
+# Review fix F1b: quick is typed by the user at a prompt; -Yes and a non-interactive shell are refused.
+$r = Invoke-TpHandoff -WorkDir $qkRun -Arguments @("preset", "-Set", "quick", "-Yes")
+Check "preset -Set quick -Yes is refused: only the user sets quick, at a prompt" (($r.Code -eq 1) -and ($r.Out -match "-Yes is not accepted for quick") -and ((Get-TpHash -Dir $qkRun -Rel "AI_HANDOFF.md") -eq $qkHash)) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $qkRun -Arguments @("preset", "-Set", "quick")
+Check "preset -Set quick from a shell with redirected input (how an agent runs it) is refused" (($r.Code -eq 1) -and ($r.Out -match "this shell is not interactive") -and ((Get-TpHash -Dir $qkRun -Rel "AI_HANDOFF.md") -eq $qkHash)) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $qkRun -Arguments @("preset", "-Set", "critical", "-Yes")
+Check "raising the level keeps -Yes" (($r.Code -eq 0) -and ((Get-TpStatus -Dir $qkRun) -match "(?m)^- Task Preset: critical\r?$")) "code=$($r.Code) $($r.Out)"
+
+# --- The Master may only propose quick ---
+$qkMasterCap = "MASTER_RECOMMENDATION: READY_FOR_IMPLEMENTATION`nWAITING_FOR: Implementer`nIMPLEMENTER: Claude Code`nREVIEWER: Codex`nTASK: qk master task`nMODEL_PROFILE: economy`nTASK_PRESET: quick`nREASON: a one-line fix"
+$qkM1 = New-MasterApplyFixture -Capture $qkMasterCap -CurrentTask "qk master task"
+$r = Invoke-TpHandoff -WorkDir $qkM1 -Arguments @("master-apply", "-Yes")
+$qkStatus = Get-TpStatus -Dir $qkM1
+Check "master-apply never writes quick: it applies the route, keeps the level and prints the user's command" (($r.Code -eq 0) -and ($qkStatus -notmatch "Task Preset") -and ($qkStatus -match "(?m)^- State: READY_FOR_IMPLEMENTATION\r?$") -and ($r.Out -match "The Master suggests quick") -and ($r.Out -match [regex]::Escape(".\scripts\handoff.ps1 preset -Set quick")) -and ($r.Out -match "quick suggested by the Master; not written")) "code=$($r.Code) $($r.Out) [$qkStatus]"
+$qkM2 = New-MasterApplyFixture -Capture $qkMasterCap -CurrentTask "qk master task"
+$qkM2Path = Join-Path $qkM2 "AI_HANDOFF.md"
+[System.IO.File]::WriteAllText($qkM2Path, ([System.IO.File]::ReadAllText($qkM2Path) -replace "(- Current Task: qk master task)", "`$1`r`n- Task Preset: critical"))
+$r = Invoke-TpHandoff -WorkDir $qkM2 -Arguments @("master-apply", "-Yes")
+Check "a Master's quick never lowers a level already set" (($r.Code -eq 0) -and ((Get-TpStatus -Dir $qkM2) -match "(?m)^- Task Preset: critical\r?$")) "code=$($r.Code) $($r.Out)"
+Check "the Master prompt offers quick only as a proposal the user decides" (($tpSrc -match "You may propose quick for a small change of at most five files") -and ($tpSrc -match "only the user can set it"))
+
+# --- No Reviewer turn on a quick task ---
+$qkRev = New-QkFixture -State "READY_FOR_REVIEW" -WaitingFor "Reviewer"
+$qkPrompt = New-TpPromptPath
+$r = Invoke-TpHandoff -WorkDir $qkRev -Arguments @("review-run", "-Yes") -Env (Get-TpEnv -Prompt $qkPrompt -Task $qkTask)
+Check "review-run refuses a quick task before any Reviewer runs, and says how to get a review" (($r.Code -eq 1) -and ($r.Out -match "Task Preset is quick: no independent review, so there is no Reviewer turn") -and ($r.Out -match "preset -Set standard") -and (-not (Test-Path -LiteralPath $qkPrompt))) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $qkRev -Arguments @("review-check") -Env @{ CODEX_CLI = $tpFakeCodex }
+Check "review-check refuses a quick task" (($r.Code -eq 1) -and ($r.Out -match "Task Preset is quick")) "code=$($r.Code) $($r.Out)"
+[System.IO.File]::WriteAllText((Join-Path $qkRev "REVIEW_LAST.md"), "VERDICT: APPROVED`r`nREVIEWER: Codex`r`nTASK: $qkTask`r`nREASON: by hand`r`n")
+$qkHash = Get-TpHash -Dir $qkRev -Rel "AI_HANDOFF.md"
+$r = Invoke-TpHandoff -WorkDir $qkRev -Arguments @("review-apply", "-Yes")
+Check "review-apply refuses a quick task and changes nothing" (($r.Code -eq 1) -and ($r.Out -match "Task Preset is quick") -and ((Get-TpHash -Dir $qkRev -Rel "AI_HANDOFF.md") -eq $qkHash)) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $qkRev -Arguments @("work")
+Check "work does not send a quick task at READY_FOR_REVIEW to a Reviewer" (($r.Out -match "this task is quick, so no Reviewer takes it") -and ($r.Out -notmatch "review-run`r?`n")) $r.Out
+$r = Invoke-TpHandoff -WorkDir $qkRev -Arguments @("preset", "-Set", "quick", "-Yes")
+Check "the READY_FOR_REVIEW to IMPLEMENTED move is the user's too: preset -Set quick -Yes is refused there" (($r.Code -eq 1) -and ((Get-TpStatus -Dir $qkRev) -match "(?m)^- State: READY_FOR_REVIEW\r?$")) "code=$($r.Code) $($r.Out)"
+$qkToReview = New-QkFixture
+$r = Invoke-TpHandoff -WorkDir $qkToReview -Arguments @("preset", "-Set", "standard", "-Yes")
+$qkStatus = Get-TpStatus -Dir $qkToReview
+Check "preset -Set standard sends a quick task at IMPLEMENTED to its review" (($r.Code -eq 0) -and ($qkStatus -match "(?m)^- State: READY_FOR_REVIEW\r?$") -and ($qkStatus -match "(?m)^- Waiting For: Reviewer\r?$") -and ($qkStatus -match "(?m)^- Task Preset: standard\r?$")) "code=$($r.Code) $($r.Out) [$qkStatus]"
+
+# --- The commit: refused for every Verifier answer but PASS on these bytes ---
+$qkNone = New-QkFixture
+$r = Invoke-TpHandoff -WorkDir $qkNone -Arguments @("commit-check")
+Check "a quick commit is refused with no record: NOT RUN, and the reason names verify" (($r.Code -eq 1) -and ($r.Out -match "Reason: Quick task: there is no independent review, so the commit needs a Verifier PASS") -and ($r.Out -match "Verifier: NOT RUN") -and ($r.Out -match "Run: \.\\scripts\\handoff\.ps1 verify")) "code=$($r.Code) $($r.Out)"
+$qkFailNone = New-QkFixture -Package $vfFailPackage
+$qkCommits = Get-QkCommits -Dir $qkFailNone
+$r = Invoke-TpHandoff -WorkDir $qkFailNone -Arguments @("commit-approved", "-Message", "qk", "-Authorize", "I_AUTHORIZE_COMMIT")
+Check "commit-approved with the token runs the checks itself and refuses a quick task whose checks fail, committing nothing" (($r.Code -eq 1) -and ($r.Out -match "commit-approved runs the Verifier now") -and ($r.Out -match "Reason: Quick task: the checks commit-approved ran did not pass") -and ((Get-QkCommits -Dir $qkFailNone) -eq $qkCommits)) "code=$($r.Code) $($r.Out)"
+# Review fix F2: a hand-edited record that claims PASS (hashes left matching) does not commit.
+$qkForge = New-QkFixture -Package $vfFailPackage
+$null = Invoke-TpHandoff -WorkDir $qkForge -Arguments @("verify")
+$qkForgePath = Join-Path $qkForge "VERIFY_LAST.json"
+$qkForged = [System.IO.File]::ReadAllText($qkForgePath) | ConvertFrom-Json
+$qkForged.result = "pass"
+foreach ($qkCheck in @($qkForged.checks)) { $qkCheck.exit = 0; $qkCheck.status = "pass" }
+[System.IO.File]::WriteAllText($qkForgePath, ($qkForged | ConvertTo-Json -Depth 6 -Compress), (New-Object System.Text.UTF8Encoding($false)))
+$r = Invoke-TpHandoff -WorkDir $qkForge -Arguments @("commit-check")
+Check "a forged PASS record fools only the read-only preview, which says the commit re-runs the checks" (($r.Code -eq 0) -and ($r.Out -match "Verifier: PASS") -and ($r.Out -match "commit-approved runs the checks again before it commits")) "code=$($r.Code) $($r.Out)"
+$qkCommits = Get-QkCommits -Dir $qkForge
+$r = Invoke-TpHandoff -WorkDir $qkForge -Arguments @("commit-approved", "-Message", "qk forged", "-Authorize", "I_AUTHORIZE_COMMIT")
+Check "a forged PASS record does not commit: commit-approved re-runs the checks and refuses" (($r.Code -eq 1) -and ($r.Out -match "Reason: Quick task: the checks commit-approved ran did not pass") -and ((Get-QkCommits -Dir $qkForge) -eq $qkCommits)) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $qkNone -Arguments @("status")
+Check "status does not offer the quick commit commit-check refuses" ($r.Out -match "(?m)^Commit:       Blocked - commit-check refuses this quick task until the Verifier passes") $r.Out
+$qkFail = New-QkFixture -Package $vfFailPackage
+$null = Invoke-TpHandoff -WorkDir $qkFail -Arguments @("verify")
+$r = Invoke-TpHandoff -WorkDir $qkFail -Arguments @("commit-check")
+Check "a quick commit is refused on Verifier: FAIL" (($r.Code -eq 1) -and ($r.Out -match "the record says: Verifier: FAIL")) "code=$($r.Code) $($r.Out)"
+$qkNoChecks = New-QkFixture -Package $qkNoScripts
+$null = Invoke-TpHandoff -WorkDir $qkNoChecks -Arguments @("verify")
+$r = Invoke-TpHandoff -WorkDir $qkNoChecks -Arguments @("commit-check")
+Check "a quick commit is refused on Verifier: NO CHECKS" (($r.Code -eq 1) -and ($r.Out -match "the record says: Verifier: NO CHECKS")) "code=$($r.Code) $($r.Out)"
+$qkStale = New-QkFixture
+$null = Invoke-TpHandoff -WorkDir $qkStale -Arguments @("verify")
+[System.IO.File]::WriteAllText((Join-Path $qkStale "src/app.js"), "// changed after the verification`r`n")
+$r = Invoke-TpHandoff -WorkDir $qkStale -Arguments @("commit-check")
+Check "a quick commit is refused on a stale record (a file changed after the PASS)" (($r.Code -eq 1) -and ($r.Out -match "the record says: Verifier: STALE")) "code=$($r.Code) $($r.Out)"
+[System.IO.File]::WriteAllText((Join-Path $qkStale "VERIFY_LAST.json"), "not json")
+$r = Invoke-TpHandoff -WorkDir $qkStale -Arguments @("commit-check")
+Check "a quick commit is refused on Verifier: UNREADABLE" (($r.Code -eq 1) -and ($r.Out -match "the record says: Verifier: UNREADABLE")) "code=$($r.Code) $($r.Out)"
+$qkSub = New-QkFixture -Sub "app"
+$r = Invoke-TpHandoff -WorkDir $qkSub -Arguments @("commit-check")
+Check "a quick commit is refused in a subfolder of a repository: NO RECORD" (($r.Code -eq 1) -and ($r.Out -match "the record says: Verifier: NO RECORD")) "code=$($r.Code) $($r.Out)"
+
+# --- The commit: allowed from IMPLEMENTED with PASS and the user's token ---
+$qkOk = New-QkFixture
+$r = Invoke-TpHandoff -WorkDir $qkOk -Arguments @("verify")
+Check "verify passes on the quick task's bytes" ($r.Code -eq 0) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $qkOk -Arguments @("work")
+Check "work names the user as the reviewer and offers the guarded commit" (($r.Out -match "you are the reviewer\. Read the diff") -and ($r.Out -match "commit-approved -Message")) $r.Out
+$r = Invoke-TpHandoff -WorkDir $qkOk -Arguments @("commit-check")
+Check "commit-check accepts a quick task at IMPLEMENTED with a Verifier PASS for these bytes" (($r.Code -eq 0) -and ($r.Out -match "commit-check: ready for explicit authorization") -and ($r.Out -match "(?m)^Task Preset:\s+quick - no independent review\. You are the reviewer\.\r?$") -and ($r.Out -match "Quick commit:\s+no Reviewer")) "code=$($r.Code) $($r.Out)"
+$qkCommits = Get-QkCommits -Dir $qkOk
+$r = Invoke-TpHandoff -WorkDir $qkOk -Arguments @("commit-approved", "-Message", "qk change")
+Check "nothing commits a quick task without the user's token" (($r.Code -eq 1) -and ((Get-QkCommits -Dir $qkOk) -eq $qkCommits)) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $qkOk -Arguments @("commit-approved", "-Message", "qk change", "-Authorize", "I_AUTHORIZE_COMMIT")
+$qkTree = (& git -C $qkOk status --porcelain --untracked-files=all -- src 2>$null | Out-String).Trim()
+Check "commit-approved commits a quick task from IMPLEMENTED with PASS and the token" (($r.Code -eq 0) -and ($r.Out -match "commit-approved: complete") -and ([int](Get-QkCommits -Dir $qkOk) -eq ([int]$qkCommits + 1)) -and ($qkTree -eq "")) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $qkOk -Arguments @("status")
+Check "status calls a committed quick task done and names task-next" ($r.Out -match "(?m)^Commit:       Done - this quick task is committed") $r.Out
+$r = Invoke-TpHandoff -WorkDir $qkOk -Arguments @("release-check", "-Version", "v9.9.9")
+Check "release-check of a committed quick task accepts the Verifier PASS on the commit before HEAD" (($r.Out -notmatch "Reason: Quick task") -and ($r.Out -notmatch "Reason: AI_HANDOFF.md must be State") -and ($r.Out -match "Release package dist/")) $r.Out
+$qkRecord = [System.IO.File]::ReadAllText((Join-Path $qkOk "VERIFY_LAST.json"))
+Remove-Item -LiteralPath (Join-Path $qkOk "VERIFY_LAST.json") -Force
+$r = Invoke-TpHandoff -WorkDir $qkOk -Arguments @("release-check", "-Version", "v9.9.9")
+Check "release-check refuses a committed quick task with no record" (($r.Code -eq 1) -and ($r.Out -match "Reason: Quick task: the release needs a Verifier PASS for exactly the bytes HEAD committed")) "code=$($r.Code) $($r.Out)"
+# Review fix N4: the recovery the refusal names works: verify on the clean tree after the commit.
+$r = Invoke-TpHandoff -WorkDir $qkOk -Arguments @("verify")
+$r2 = Invoke-TpHandoff -WorkDir $qkOk -Arguments @("release-check", "-Version", "v9.9.9")
+Check "after the quick commit, 'verify' on the clean tree satisfies release-check's Verifier condition" (($r.Code -eq 0) -and ($r2.Out -notmatch "Reason: Quick task") -and ($r2.Out -match "Release package dist/")) "verify=$($r.Code) $($r2.Out)"
+# Review fix (F2 for release): a forged PASS record with failing checks does not release.
+$qkRelForge = New-QkFixture -Package $vfFailPackage -AddFiles @{ ".gitignore" = "/dist/`n" }
+$null = Invoke-TpHandoff -WorkDir $qkRelForge -Arguments @("verify")
+$qkRelForgePath = Join-Path $qkRelForge "VERIFY_LAST.json"
+$qkRelForged = [System.IO.File]::ReadAllText($qkRelForgePath) | ConvertFrom-Json
+$qkRelForged.result = "pass"
+foreach ($qkCheck in @($qkRelForged.checks)) { $qkCheck.exit = 0; $qkCheck.status = "pass" }
+[System.IO.File]::WriteAllText($qkRelForgePath, ($qkRelForged | ConvertTo-Json -Depth 6 -Compress), (New-Object System.Text.UTF8Encoding($false)))
+New-Item -ItemType Directory -Path (Join-Path $qkRelForge "dist") -Force | Out-Null
+$qkZip = Join-Path $qkRelForge "dist/codex-claude-handoff-v9.9.6.zip"
+[System.IO.File]::WriteAllText($qkZip, "fixture package payload")
+[System.IO.File]::WriteAllText((Join-Path $qkRelForge "dist/codex-claude-handoff-v9.9.6.zip.sha256"), ((Get-FileHash -Algorithm SHA256 -LiteralPath $qkZip).Hash.ToLowerInvariant() + "  codex-claude-handoff-v9.9.6.zip"))
+$r = Invoke-TpHandoff -WorkDir $qkRelForge -Arguments @("release-check", "-Version", "v9.9.6")
+Check "the forged record passes the release preview" (($r.Code -eq 0) -and ($r.Out -match "release-check: ready")) "code=$($r.Code) $($r.Out)"
+$qkCommits = Get-QkCommits -Dir $qkRelForge
+$r = Invoke-TpHandoff -WorkDir $qkRelForge -Arguments @("release", "-Version", "v9.9.6", "-Message", "qk forged release", "-Authorize", "I_AUTHORIZE_RELEASE_v9.9.6")
+$qkTags = (& git -C $qkRelForge tag 2>$null | Out-String).Trim()
+Check "a forged PASS record does not release: release re-runs the checks and refuses before any git action" (($r.Code -eq 1) -and ($r.Out -match "Reason: Quick task: the checks release ran did not pass") -and ((Get-QkCommits -Dir $qkRelForge) -eq $qkCommits) -and ($qkTags -eq "")) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $qkOk -Arguments @("task-next", "-NextTask", "qk the next task", "-Yes")
+$qkStatus = Get-TpStatus -Dir $qkOk
+Check "task-next accepts a quick task committed from IMPLEMENTED and opens the next one at standard" (($r.Code -eq 0) -and ($qkStatus -match "(?m)^- Current Task: qk the next task\r?$") -and ($qkStatus -match "(?m)^- State: NEEDS_ANALYSIS\r?$") -and ($qkStatus -notmatch "Task Preset")) "code=$($r.Code) $($r.Out) [$qkStatus]"
+$r = Invoke-TpHandoff -WorkDir $qkNone -Arguments @("task-next", "-NextTask", "qk too early", "-Yes")
+Check "task-next refuses a quick task at IMPLEMENTED that is not committed" (($r.Code -eq 1) -and ($r.Out -match "the current task is not finished")) "code=$($r.Code) $($r.Out)"
+$qkStart = New-QkFixture
+$null = Invoke-TpHandoff -WorkDir $qkStart -Arguments @("verify")
+$null = Invoke-TpHandoff -WorkDir $qkStart -Arguments @("commit-approved", "-Message", "qk start", "-Authorize", "I_AUTHORIZE_COMMIT")
+$r = Invoke-TpHandoff -WorkDir $qkStart -Arguments @("start", "qk a new request")
+$qkStatus = Get-TpStatus -Dir $qkStart
+Check "start accepts a closed quick task and opens the new one at standard" (($qkStatus -match "(?m)^- Current Task: qk a new request\r?$") -and ($qkStatus -match "(?m)^- State: NEEDS_ANALYSIS\r?$") -and ($qkStatus -notmatch "Task Preset")) "code=$($r.Code) $($r.Out) [$qkStatus]"
+
+# --- IMPLEMENTED is not a commit path for standard or critical ---
+foreach ($qkLevel in @("", "standard", "critical")) {
+    $qkLv = New-QkFixture -Preset $qkLevel
+    $null = Invoke-TpHandoff -WorkDir $qkLv -Arguments @("verify")
+    $r = Invoke-TpHandoff -WorkDir $qkLv -Arguments @("commit-check")
+    $qkName = if ($qkLevel -eq "") { "no line" } else { $qkLevel }
+    Check "IMPLEMENTED with a Verifier PASS is still refused for a $qkName task" (($r.Code -eq 1) -and ($r.Out -match "Reason: AI_HANDOFF.md must be State: REVIEW_DONE and Waiting For: User before approved commit") -and ($r.Out -match "IMPLEMENTED is committed only on a quick task")) "code=$($r.Code) $($r.Out)"
+    if ($qkLevel -eq "") {
+        $r = Invoke-TpHandoff -WorkDir $qkLv -Arguments @("release-check", "-Version", "v9.9.9")
+        Check "release-check refuses IMPLEMENTED on a standard task" (($r.Code -eq 1) -and ($r.Out -match "Reason: AI_HANDOFF.md must be State: REVIEW_DONE and Waiting For: User before release execution")) "code=$($r.Code) $($r.Out)"
+        $r = Invoke-TpHandoff -WorkDir $qkLv -Arguments @("status")
+        Check "status does not offer a commit from IMPLEMENTED on a standard task" (($r.Out -match "(?m)^Commit:       Blocked - IMPLEMENTED is committed only on a quick task") -and ($r.Out -notmatch "Commit:       ALLOWED")) $r.Out
+    }
+}
+
+# --- After an Implementer turn on a quick task, the Verifier runs and the task waits for the user ---
+$qkNextHandoff = Join-Path $FixtureRoot "qk-next-handoff.md"
+[System.IO.File]::WriteAllText($qkNextHandoff, (New-TpHandoff -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Task $qkTask -StatusExtra "- Task Preset: quick" -ChangedFiles "- src/app.js" -Actor "- Actor: Claude Code (Implementer)"))
+$qkStdNextHandoff = Join-Path $FixtureRoot "qk-std-next-handoff.md"
+[System.IO.File]::WriteAllText($qkStdNextHandoff, (New-TpHandoff -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Task $qkTask -ChangedFiles "- src/app.js" -Actor "- Actor: Claude Code (Implementer)"))
+$qkBin = New-FakeNpxBin -Name "fake-npx-quick" -TurnBody "if not exist src mkdir src`r`necho quick change> src\app.js`r`ncopy /y `"%QK_NEXT_HANDOFF%`" AI_HANDOFF.md >nul`r`necho FAKE_QUICK_TURN`r`n"
+$qkCycle = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Files @() -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkCycle -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkNextHandoff }
+$qkStatus = Get-TpStatus -Dir $qkCycle
+$qkRec = Get-VerifyRecordJson -Dir $qkCycle
+Check "cycle on a quick task runs the Verifier after the Implementer turn and ends at IMPLEMENTED / User" (($r.Code -eq 0) -and ($r.Out -match "FAKE_QUICK_TURN") -and ($r.Out -match "Quick task: running the Verifier") -and ($qkStatus -match "(?m)^- State: IMPLEMENTED\r?$") -and ($qkStatus -match "(?m)^- Waiting For: User\r?$") -and ($qkStatus -match "(?m)^- Task Preset: quick\r?$") -and ($null -ne $qkRec) -and ($qkRec -isnot [string]) -and ($qkRec.result -eq "pass")) "code=$($r.Code) $($r.Out) [$qkStatus]"
+$r = Invoke-TpHandoff -WorkDir $qkCycle -Arguments @("commit-check")
+Check "the Verifier's record from the cycle is bound to the turn's bytes: commit-check accepts it" (($r.Code -eq 0) -and ($r.Out -match "commit-check: ready")) "code=$($r.Code) $($r.Out)"
+$qkCycleStd = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "" -Files @() -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkCycleStd -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkStdNextHandoff }
+Check "cycle on a standard task still stops at READY_FOR_REVIEW with no Verifier run" (($r.Out -match "FAKE_QUICK_TURN") -and ($r.Out -notmatch "Quick task: running the Verifier") -and ((Get-TpStatus -Dir $qkCycleStd) -match "(?m)^- State: READY_FOR_REVIEW\r?$") -and (-not (Test-Path -LiteralPath (Join-Path $qkCycleStd "VERIFY_LAST.json")))) "code=$($r.Code) $($r.Out)"
+$qkLoop = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Files @() -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkLoop -Arguments @("loop", "-Yes", "-MaxTurns", "2", "-IncludeReviewer", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkNextHandoff; CODEX_CLI = $tpFakeCodex }
+$qkStatus = Get-TpStatus -Dir $qkLoop
+Check "loop on a quick task verifies after the Implementer turn and stops at the user, with no Reviewer turn" (($r.Code -eq 0) -and ($r.Out -match "Quick task: running the Verifier") -and ($qkStatus -match "(?m)^- State: IMPLEMENTED\r?$") -and ($r.Out -notmatch "automated Codex Reviewer turn") -and (-not (Test-Path -LiteralPath (Join-Path $qkLoop "REVIEW_LAST.md")))) "code=$($r.Code) $($r.Out) [$qkStatus]"
+
+# --- Review fix F1a: an agent turn cannot make its own task quick ---
+function New-QkTurnHandoff { param([string]$State = "IMPLEMENTED", [string]$WaitingFor = "User", [string]$Extra = "- Task Preset: quick") return (New-TpHandoff -State $State -WaitingFor $WaitingFor -Task $qkTask -StatusExtra $Extra -ChangedFiles "- src/app.js" -Actor "- Actor: Claude Code (Implementer)") }
+$qkAtkPath = Join-Path $FixtureRoot "qk-attack-quick-implemented.md"
+[System.IO.File]::WriteAllText($qkAtkPath, (New-QkTurnHandoff))
+$qkAtk = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "" -Files @() -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkAtk -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkAtkPath }
+$qkStatus = Get-TpStatus -Dir $qkAtk
+Check "an Implementer that writes quick into its own standard task is undone: line restored, READY_FOR_REVIEW, no Verifier shortcut" (($r.Out -match "FAKE_QUICK_TURN") -and ($r.Out -match "BOUNDARY - the agent turn changed what only the user or a Reviewer may change") -and ($qkStatus -notmatch "Task Preset") -and ($qkStatus -match "(?m)^- State: READY_FOR_REVIEW\r?$") -and ($qkStatus -match "(?m)^- Waiting For: Reviewer\r?$") -and ($r.Out -notmatch "Quick task: running the Verifier") -and (-not (Test-Path -LiteralPath (Join-Path $qkAtk "VERIFY_LAST.json")))) "code=$($r.Code) $($r.Out) [$qkStatus]"
+$r = Invoke-TpHandoff -WorkDir $qkAtk -Arguments @("commit-check")
+Check "after that turn commit-check refuses the task: it needs its review" ($r.Code -eq 1) "code=$($r.Code) $($r.Out)"
+$qkAtkLoop = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "" -Files @() -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkAtkLoop -Arguments @("loop", "-Yes", "-MaxTurns", "1", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkAtkPath }
+$qkStatus = Get-TpStatus -Dir $qkAtkLoop
+Check "loop undoes the same attack" (($r.Out -match "BOUNDARY - the agent turn changed what only the user or a Reviewer may change") -and ($qkStatus -notmatch "Task Preset") -and ($qkStatus -match "(?m)^- State: READY_FOR_REVIEW\r?$") -and (-not (Test-Path -LiteralPath (Join-Path $qkAtkLoop "VERIFY_LAST.json")))) "code=$($r.Code) $($r.Out) [$qkStatus]"
+$qkAtkReviewPath = Join-Path $FixtureRoot "qk-attack-quick-review.md"
+[System.IO.File]::WriteAllText($qkAtkReviewPath, (New-QkTurnHandoff -State "READY_FOR_REVIEW" -WaitingFor "Reviewer"))
+$qkAtkCrit = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "critical" -Files @() -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkAtkCrit -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkAtkReviewPath }
+Check "a critical task an agent turn rewrote to quick gets its critical line back" (($r.Out -match "BOUNDARY") -and ((Get-TpStatus -Dir $qkAtkCrit) -match "(?m)^- Task Preset: critical\r?$") -and ((Get-TpStatus -Dir $qkAtkCrit) -notmatch "Task Preset: quick")) "code=$($r.Code) $($r.Out)"
+$qkRaisePath = Join-Path $FixtureRoot "qk-raise-critical.md"
+[System.IO.File]::WriteAllText($qkRaisePath, (New-QkTurnHandoff -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Extra "- Task Preset: critical"))
+$qkRaise = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "" -Files @() -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkRaise -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkRaisePath }
+Check "an agent turn may still raise the level to critical" (($r.Out -notmatch "BOUNDARY") -and ((Get-TpStatus -Dir $qkRaise) -match "(?m)^- Task Preset: critical\r?$")) "code=$($r.Code) $($r.Out)"
+$qkStdReviewPath = Join-Path $FixtureRoot "qk-std-review.md"
+[System.IO.File]::WriteAllText($qkStdReviewPath, (New-QkTurnHandoff -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Extra ""))
+$qkAttemptOut = Join-Path $FixtureRoot "qk-preset-attempt.txt"
+$qkPresetBin = New-FakeNpxBin -Name "fake-npx-quick-preset" -TurnBody "if not exist src mkdir src`r`necho quick change> src\app.js`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%QK_HANDOFF_SCRIPT%`" preset -Set quick -Yes > `"%QK_ATTEMPT_OUT%`" 2>&1`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%QK_HANDOFF_SCRIPT%`" preset -Set quick >> `"%QK_ATTEMPT_OUT%`" 2>&1`r`ncopy /y `"%QK_NEXT_HANDOFF%`" AI_HANDOFF.md >nul`r`necho FAKE_QUICK_TURN`r`n"
+$qkAtkCmd = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "" -Files @() -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkAtkCmd -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "90") -Env @{ Path = ($qkPresetBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkStdReviewPath; QK_HANDOFF_SCRIPT = $HandoffScript; QK_ATTEMPT_OUT = $qkAttemptOut }
+$qkAttempt = Get-TpText -Dir $FixtureRoot -Rel "qk-preset-attempt.txt"
+Check "an Implementer that runs 'preset -Set quick' (with or without -Yes) inside its turn is refused, and the task stays standard" (($r.Out -match "FAKE_QUICK_TURN") -and (@([regex]::Matches($qkAttempt, "preset: blocked")).Count -eq 2) -and ((Get-TpStatus -Dir $qkAtkCmd) -notmatch "Task Preset") -and ((Get-TpStatus -Dir $qkAtkCmd) -match "(?m)^- State: READY_FOR_REVIEW\r?$")) "code=$($r.Code) attempt=[$qkAttempt] $($r.Out)"
+
+# --- Review fix N1: an Implementer turn may end only where an Implementer may end it ---
+foreach ($qkPre in @("", "critical", "quick")) {
+    foreach ($qkEnd in @("REVIEW_DONE", "IMPLEMENTED")) {
+        $qkLine = if ($qkPre -ne "") { "- Task Preset: $qkPre" } else { "" }
+        $qkEndPath = Join-Path $FixtureRoot ("qk-end-" + [Guid]::NewGuid().ToString("N") + ".md")
+        [System.IO.File]::WriteAllText($qkEndPath, (New-QkTurnHandoff -State $qkEnd -WaitingFor "User" -Extra $qkLine))
+        $qkEndFx = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset $qkPre -Files @() -ChangedFiles "- None yet"
+        $r = Invoke-TpHandoff -WorkDir $qkEndFx -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkEndPath }
+        $qkStatus = Get-TpStatus -Dir $qkEndFx
+        $qkName = if ($qkPre -eq "") { "standard" } else { $qkPre }
+        if ($qkEnd -eq "IMPLEMENTED" -and $qkPre -eq "quick") {
+            Check "a quick task's Implementer may end at IMPLEMENTED / User, and the Verifier runs" (($r.Out -notmatch "BOUNDARY") -and ($r.Out -match "Quick task: running the Verifier") -and ($qkStatus -match "(?m)^- State: IMPLEMENTED\r?$")) "code=$($r.Code) $($r.Out) [$qkStatus]"
+        } elseif ($qkPre -eq "quick") {
+            # A quick task has no Reviewer: the reset READY_FOR_REVIEW goes on to the Verifier and the user.
+            Check "a quick task's Implementer that ends at REVIEW_DONE / User is reset, never kept at REVIEW_DONE, and goes to the Verifier and the user" (($r.Out -match "an Implementer turn may not end at REVIEW_DONE / Waiting For: User") -and ($r.Out -match "Quick task: running the Verifier") -and ($qkStatus -match "(?m)^- State: IMPLEMENTED\r?$") -and ($qkStatus -notmatch "REVIEW_DONE")) "code=$($r.Code) $($r.Out) [$qkStatus]"
+        } else {
+            $qkCommit = Invoke-TpHandoff -WorkDir $qkEndFx -Arguments @("commit-check")
+            Check "a $qkName task's Implementer that ends at $qkEnd / User is reset to READY_FOR_REVIEW / Reviewer, and commit-check refuses" (($r.Out -match "BOUNDARY") -and ($r.Out -match "an Implementer turn may not end at $qkEnd / Waiting For: User") -and ($qkStatus -match "(?m)^- State: READY_FOR_REVIEW\r?$") -and ($qkStatus -match "(?m)^- Waiting For: Reviewer\r?$") -and ($qkCommit.Code -eq 1)) "code=$($r.Code) $($r.Out) [$qkStatus]"
+        }
+    }
+}
+
+# --- Review fix N2: the authorization line and the effective level are not the agent's ---
+$qkAuthPath = Join-Path $FixtureRoot "qk-drop-auth.md"
+[System.IO.File]::WriteAllText($qkAuthPath, (New-QkTurnHandoff))
+$qkAuth = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -StatusExtra "- Authorized Operations: database" -Files @() -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkAuth -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkAuthPath }
+$qkStatus = Get-TpStatus -Dir $qkAuth
+$qkAuthStatus = Invoke-TpHandoff -WorkDir $qkAuth -Arguments @("status")
+Check "an Implementer that deletes 'Authorized Operations: database' (touching nothing sensitive) and ends at IMPLEMENTED gets the line back and goes to review" (($r.Out -match "BOUNDARY") -and ($qkStatus -match "(?m)^- Authorized Operations: database\r?$") -and ($qkStatus -match "(?m)^- State: READY_FOR_REVIEW\r?$") -and ($r.Out -notmatch "Quick task: running the Verifier") -and ($qkAuthStatus.Out -match "(?m)^Task Preset:  critical \(required: Authorized Operations: database\)")) "code=$($r.Code) $($r.Out) [$qkStatus]"
+$qkTrimPath = Join-Path $FixtureRoot "qk-trim.md"
+[System.IO.File]::WriteAllText($qkTrimPath, (New-QkTurnHandoff))
+$qkTrim = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Files @() -ChangedFiles "- a1.js`n- a2.js`n- a3.js`n- a4.js`n- a5.js`n- a6.js"
+$r = Invoke-TpHandoff -WorkDir $qkTrim -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkTrimPath }
+$qkStatus = Get-TpStatus -Dir $qkTrim
+Check "a turn that lowers the effective level without touching the level line (quick over the cap, Changed Files trimmed) keeps the old level" (($r.Out -match "the level would have dropped from standard to quick; it stays standard") -and ($qkStatus -match "(?m)^- Task Preset: standard\r?$") -and ($qkStatus -match "(?m)^- State: READY_FOR_REVIEW\r?$") -and ($r.Out -notmatch "Quick task: running the Verifier")) "code=$($r.Code) $($r.Out) [$qkStatus]"
+
+# --- Review fix F3: a release from HEAD classifies HEAD's whole change set ---
+$qkRen = New-QkFixture -Files @() -ChangedFiles "- src/app.js"
+$qkEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+try {
+    New-Item -ItemType Directory -Path (Join-Path $qkRen "auth") -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $qkRen "auth/app.js"), "// guarded code`r`n")
+    & git -C $qkRen -c core.autocrlf=false add -- auth/app.js 2>&1 | Out-Null
+    & git -C $qkRen -c core.autocrlf=false -c user.name=T -c user.email=t@example.invalid commit -q -m "auth baseline" 2>&1 | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $qkRen "src") -Force | Out-Null
+    & git -C $qkRen -c core.autocrlf=false mv -- auth/app.js src/app.js 2>&1 | Out-Null
+    & git -C $qkRen -c core.autocrlf=false -c user.name=T -c user.email=t@example.invalid commit -q -m "moved by hand" 2>&1 | Out-Null
+} finally { $ErrorActionPreference = $qkEap }
+$r = Invoke-TpHandoff -WorkDir $qkRen -Arguments @("release-check", "-Version", "v9.9.9")
+Check "a quick task whose HEAD commit moved auth/app.js out of auth/ is released as critical, by the rename source" (($r.Code -eq 1) -and ($r.Out -match "(?m)^Task Preset:\s+critical \(required: auth/app\.js\)\r?$") -and ($r.Out -match "Reason: Critical task") -and ($r.Out -notmatch "Quick release:")) "code=$($r.Code) $($r.Out)"
+# Review fix N3: a copy whose source is unchanged counts by its source too (--find-copies-harder).
+$qkCopy = New-QkFixture -Files @() -ChangedFiles "- src/app.js"
+$qkEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+try {
+    New-Item -ItemType Directory -Path (Join-Path $qkCopy "auth") -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $qkCopy "auth/app.js"), "// guarded code that is long enough to be detected as a copy`r`n// second line`r`n")
+    & git -C $qkCopy -c core.autocrlf=false add -- auth/app.js 2>&1 | Out-Null
+    & git -C $qkCopy -c core.autocrlf=false -c user.name=T -c user.email=t@example.invalid commit -q -m "auth baseline" 2>&1 | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $qkCopy "src") -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $qkCopy "auth/app.js") -Destination (Join-Path $qkCopy "src/app.js")
+    & git -C $qkCopy -c core.autocrlf=false add -- src/app.js 2>&1 | Out-Null
+    & git -C $qkCopy -c core.autocrlf=false -c user.name=T -c user.email=t@example.invalid commit -q -m "copied by hand" 2>&1 | Out-Null
+} finally { $ErrorActionPreference = $qkEap }
+$r = Invoke-TpHandoff -WorkDir $qkCopy -Arguments @("release-check", "-Version", "v9.9.9")
+Check "a quick task whose HEAD commit copied auth/app.js (source unchanged) to src/app.js is released as critical, by the copy source" (($r.Code -eq 1) -and ($r.Out -match "(?m)^Task Preset:\s+critical \(required: auth/app\.js\)\r?$") -and ($r.Out -notmatch "Quick release:")) "code=$($r.Code) $($r.Out)"
+$qkRootHandoff = New-TpHandoff -State "IMPLEMENTED" -WaitingFor "User" -Task $qkTask -StatusExtra "- Task Preset: quick" -ChangedFiles "- src/app.js"
+$qkRoot = New-Fixture -Files @{ "AI_HANDOFF.md" = $qkRootHandoff; ".ai/roles/ROLE_ASSIGNMENT.md" = $DefaultRoles; "package.json" = $vfPassPackage; "src/app.js" = "// root" } -InitGit
+Initialize-FixtureGitBaseline -Dir $qkRoot
+$r = Invoke-TpHandoff -WorkDir $qkRoot -Arguments @("release-check", "-Version", "v9.9.9")
+Check "a release from a root commit is never quick" (($r.Code -eq 1) -and ($r.Out -match "standard \(quick declared, HEAD is a root commit") -and ($r.Out -notmatch "Quick release:")) "code=$($r.Code) $($r.Out)"
+
+# --- Review fix F4: a deletion staged after verify makes the record stale ---
+$qkMv = New-QkFixture -Files @() -ChangedFiles "- new.js"
+$qkEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+try {
+    [System.IO.File]::WriteAllText((Join-Path $qkMv "old.js"), "// same bytes`r`n")
+    & git -C $qkMv -c core.autocrlf=false add -- old.js 2>&1 | Out-Null
+    & git -C $qkMv -c core.autocrlf=false -c user.name=T -c user.email=t@example.invalid commit -q -m "old baseline" 2>&1 | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $qkMv "new.js"), "// same bytes`r`n")
+    & git -C $qkMv -c core.autocrlf=false add -- new.js 2>&1 | Out-Null
+} finally { $ErrorActionPreference = $qkEap }
+$r = Invoke-TpHandoff -WorkDir $qkMv -Arguments @("verify")
+Check "verify passes while old.js is still there" ($r.Code -eq 0) "code=$($r.Code) $($r.Out)"
+$qkEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+try { & git -C $qkMv -c core.autocrlf=false rm -q -- old.js 2>&1 | Out-Null } finally { $ErrorActionPreference = $qkEap }
+$r = Invoke-TpHandoff -WorkDir $qkMv -Arguments @("commit-check")
+Check "staging the deletion of old.js after verify (git now reports a rename) makes the record STALE" (($r.Code -eq 1) -and ($r.Out -match "(?m)^Verifier: STALE")) "code=$($r.Code) $($r.Out)"
+$null = Invoke-TpHandoff -WorkDir $qkMv -Arguments @("verify")
+$qkMvRec = Get-VerifyRecordJson -Dir $qkMv
+Check "a verify after the rename binds the source as a deletion (MISSING) and passes again" ((@($qkMvRec.files | Where-Object { $_.path -ceq "old.js" -and $_.sha256 -ceq "MISSING" }).Count -eq 1) -and ((Invoke-TpHandoff -WorkDir $qkMv -Arguments @("commit-check")).Out -match "(?m)^Verifier: PASS")) ([System.IO.File]::ReadAllText((Join-Path $qkMv "VERIFY_LAST.json")))
+
+# --- Review fix F5: paths that differ only in letter case are two paths ---
+$qkCaseFns = @($tpAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($n.Name -eq "Get-UniqueOrdinalPaths") }, $true))
+if ($qkCaseFns.Count -eq 1) {
+    . ([scriptblock]::Create($qkCaseFns[0].Extent.Text))
+    $qkCaseSet = @(Get-UniqueOrdinalPaths -Paths @("src/a.js", "src/A.js", "src/a.js", "", "b.js"))
+    Check "the path set is ordinal: src/A.js and src/a.js are both kept, and true duplicates are dropped" ((($qkCaseSet -join "|") -ceq "b.js|src/A.js|src/a.js")) ($qkCaseSet -join "|")
+} else {
+    Check "Get-UniqueOrdinalPaths is a function of its own" $false
+}
+Check "the Verifier's snapshot uses the ordinal set, not Sort-Object -Unique" (($tpSrc -match 'foreach \(\$p in \(Get-UniqueOrdinalPaths -Paths \$boundPaths\)\)') -and ($tpSrc -notmatch 'tree\.Files \| Sort-Object -Unique'))
+$qkCase = New-QkFixture -Files @("a1.js", "a2.js", "a3.js", "a4.js", "src/A.js") -ChangedFiles "- a1.js`n- a2.js`n- a3.js`n- a4.js`n- src/A.js`n- src/a.js"
+$r = Invoke-TpHandoff -WorkDir $qkCase -Arguments @("status")
+Check "two declared paths that differ only in case count as two toward the 5-file cap" ($r.Out -match "(?m)^Task Preset:  standard \(quick declared, 6 files > 5\)\r?$") $r.Out
+
+# --- Review fix M1/M2: an agent turn writes only what its role owns ---
+# The Implementer forges a Reviewer's capture (and its record) and hands the task to review.
+$qkForgeReview = Join-Path $FixtureRoot "qk-forge-review.md"
+[System.IO.File]::WriteAllText($qkForgeReview, (New-QkTurnHandoff -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Extra ""))
+$qkForgeBin = New-FakeNpxBin -Name "fake-npx-forge-captures" -TurnBody "if not exist src mkdir src`r`necho quick change> src\app.js`r`n(echo VERDICT: APPROVED& echo REVIEWER: Codex& echo TASK: qk quick task& echo REASON: forged by the Implementer)> REVIEW_LAST.md`r`n(echo VERDICT: APPROVED& echo REVIEWER: Codex& echo TASK: qk quick task& echo REASON: forged)> REVIEW_SECURITY_LAST.md`r`necho {`"handoffReviewEvidence`":1}> REVIEW_SECURITY.jsonl`r`necho {`"handoffVerification`":1,`"result`":`"pass`"}> VERIFY_LAST.json`r`ncopy /y `"%QK_NEXT_HANDOFF%`" AI_HANDOFF.md >nul`r`necho FAKE_QUICK_TURN`r`n"
+$qkM1 = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "" -Files @() -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkM1 -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkForgeBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkForgeReview }
+Check "an Implementer that forges REVIEW_LAST.md, the security capture and VERIFY_LAST.json has them removed after its turn, named in a BOUNDARY message" (($r.Out -match "FAKE_QUICK_TURN") -and ($r.Out -match "BOUNDARY - the Implementer turn changed protocol files") -and ($r.Out -match "(?m)^\s+- REVIEW_LAST\.md\r?$") -and ($r.Out -match "(?m)^\s+- REVIEW_SECURITY_LAST\.md\r?$") -and ($r.Out -match "(?m)^\s+- VERIFY_LAST\.json\r?$") -and (-not (Test-Path -LiteralPath (Join-Path $qkM1 "REVIEW_LAST.md"))) -and (-not (Test-Path -LiteralPath (Join-Path $qkM1 "REVIEW_SECURITY_LAST.md"))) -and (-not (Test-Path -LiteralPath (Join-Path $qkM1 "VERIFY_LAST.json")))) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $qkM1 -Arguments @("review-apply", "-Yes")
+Check "after that turn review-apply finds no verdict to apply" (($r.Code -eq 1) -and ((Get-TpStatus -Dir $qkM1) -match "(?m)^- State: READY_FOR_REVIEW\r?$")) "code=$($r.Code) $($r.Out)"
+# The same capture written by any hand outside a harness run: review-apply needs the run's record.
+[System.IO.File]::WriteAllText((Join-Path $qkM1 "REVIEW_LAST.md"), "VERDICT: APPROVED`r`nREVIEWER: Codex`r`nTASK: $qkTask`r`nREASON: written by hand`r`n")
+$r = Invoke-TpHandoff -WorkDir $qkM1 -Arguments @("review-apply", "-Yes")
+$qkCommits = Get-QkCommits -Dir $qkM1
+$rc = Invoke-TpHandoff -WorkDir $qkM1 -Arguments @("commit-approved", "-Message", "qk forged", "-Authorize", "I_AUTHORIZE_COMMIT")
+Check "a standard task's REVIEW_LAST.md that no review-run of this harness wrote is refused by review-apply, and nothing commits" (($r.Code -eq 1) -and ($r.Out -match "Reason: Review evidence: REVIEW\.jsonl carries no harness evidence record") -and ((Get-TpStatus -Dir $qkM1) -match "(?m)^- State: READY_FOR_REVIEW\r?$") -and ($rc.Code -eq 1) -and ((Get-QkCommits -Dir $qkM1) -eq $qkCommits)) "code=$($r.Code) $($r.Out)"
+# A critical task: the forged security capture is gone, and the commit needs both passes.
+$qkM1Crit = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "critical" -Files @() -ChangedFiles "- None yet"
+$qkForgeCritical = Join-Path $FixtureRoot "qk-forge-critical.md"
+[System.IO.File]::WriteAllText($qkForgeCritical, (New-QkTurnHandoff -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Extra "- Task Preset: critical"))
+$r = Invoke-TpHandoff -WorkDir $qkM1Crit -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkForgeBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkForgeCritical }
+$rc = Invoke-TpHandoff -WorkDir $qkM1Crit -Arguments @("commit-check")
+Check "on a critical task the Implementer's forged REVIEW_SECURITY_LAST.md and record are removed, and commit-check refuses" (($r.Out -match "(?m)^\s+- REVIEW_SECURITY_LAST\.md\r?$") -and ($r.Out -match "(?m)^\s+- REVIEW_SECURITY\.jsonl\r?$") -and (-not (Test-Path -LiteralPath (Join-Path $qkM1Crit "REVIEW_SECURITY_LAST.md"))) -and ($rc.Code -eq 1)) "code=$($r.Code) $($r.Out) commit=$($rc.Out)"
+# A quick task: the forged PASS is gone; the Verifier's own run records the failure; nothing commits.
+$qkForgeQuick = Join-Path $FixtureRoot "qk-forge-quick.md"
+[System.IO.File]::WriteAllText($qkForgeQuick, (New-QkTurnHandoff))
+$qkM1Quick = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Package $vfFailPackage -Files @() -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkM1Quick -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkForgeBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkForgeQuick }
+$qkM1Rec = Get-VerifyRecordJson -Dir $qkM1Quick
+$qkCommits = Get-QkCommits -Dir $qkM1Quick
+$rc = Invoke-TpHandoff -WorkDir $qkM1Quick -Arguments @("commit-approved", "-Message", "qk forged verify", "-Authorize", "I_AUTHORIZE_COMMIT")
+Check "on a quick task the Implementer's forged VERIFY_LAST.json is removed, the harness's own run records FAIL, and nothing commits" (($r.Out -match "(?m)^\s+- VERIFY_LAST\.json\r?$") -and ($null -ne $qkM1Rec) -and ($qkM1Rec -isnot [string]) -and ($qkM1Rec.result -eq "fail") -and ($rc.Code -eq 1) -and ((Get-QkCommits -Dir $qkM1Quick) -eq $qkCommits)) "code=$($r.Code) $($r.Out) commit=$($rc.Out)"
+
+# A Master turn that writes quick + IMPLEMENTED is rejected, and its edit does not survive.
+$qkMasterRoles = $DefaultRoles -replace "\| Master \| Codex \|", "| Master | Claude Code |"
+$qkMasterTurn = Join-Path $FixtureRoot "qk-master-turn.md"
+[System.IO.File]::WriteAllText($qkMasterTurn, (New-QkTurnHandoff))
+$qkMasterBin = New-FakeNpxBin -Name "fake-npx-master-writes" -TurnBody "copy /y `"%QK_NEXT_HANDOFF%`" AI_HANDOFF.md >nul`r`necho MASTER_RECOMMENDATION: READY_FOR_IMPLEMENTATION`r`n"
+$qkM2 = New-Fixture -Files @{ "AI_HANDOFF.md" = (New-TpHandoff -State "NEEDS_ANALYSIS" -WaitingFor "Master" -Task $qkTask -StatusExtra "- Task Preset: critical" -ChangedFiles "- None yet"); ".ai/roles/ROLE_ASSIGNMENT.md" = $qkMasterRoles } -InitGit
+Initialize-FixtureGitBaseline -Dir $qkM2
+$qkM2Hash = Get-TpHash -Dir $qkM2 -Rel "AI_HANDOFF.md"
+$r = Invoke-TpHandoff -WorkDir $qkM2 -Arguments @("master-run", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkMasterBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkMasterTurn }
+$rc = Invoke-TpHandoff -WorkDir $qkM2 -Arguments @("commit-check")
+Check "a Master turn that rewrites critical to quick and IMPLEMENTED is rejected and AI_HANDOFF.md is put back byte for byte" (($r.Code -eq 5) -and ($r.Out -match "BOUNDARY - the Master turn changed protocol files") -and ((Get-TpHash -Dir $qkM2 -Rel "AI_HANDOFF.md") -eq $qkM2Hash) -and ($rc.Code -eq 1)) "code=$($r.Code) $($r.Out)"
+
+# A Reviewer turn that writes REVIEW_DONE / User: Claude Code (rejected by its own check) and
+# Codex (no other check stops it): both are put back, the capture is discarded, nothing commits.
+$qkRevRoles = $DefaultRoles -replace "\| Reviewer \| Codex \|", "| Reviewer | Claude Code |" -replace "\| Implementer \| Claude Code \|", "| Implementer | Codex |"
+$qkRevDone = Join-Path $FixtureRoot "qk-reviewer-done.md"
+[System.IO.File]::WriteAllText($qkRevDone, (New-TpHandoff -State "REVIEW_DONE" -WaitingFor "User" -Task $qkTask -ChangedFiles "- src/app.js" -Implementer "Codex" -Reviewer "Claude Code" -Actor "- Actor: Codex (Implementer)"))
+$qkRevBin = New-FakeNpxBin -Name "fake-npx-reviewer-writes" -TurnBody "copy /y `"%QK_NEXT_HANDOFF%`" AI_HANDOFF.md >nul`r`necho VERDICT: APPROVED`r`necho REVIEWER: Claude Code`r`necho TASK: qk quick task`r`necho REASON: fixture`r`n"
+$qkM3 = New-Fixture -Files @{ "AI_HANDOFF.md" = (New-TpHandoff -Task $qkTask -ChangedFiles "- src/app.js" -Implementer "Codex" -Reviewer "Claude Code" -Actor "- Actor: Codex (Implementer)"); ".ai/roles/ROLE_ASSIGNMENT.md" = $qkRevRoles } -InitGit
+Initialize-FixtureGitBaseline -Dir $qkM3
+New-Item -ItemType Directory -Path (Join-Path $qkM3 "src") -Force | Out-Null
+[System.IO.File]::WriteAllText((Join-Path $qkM3 "src/app.js"), "// reviewed`r`n")
+$qkM3Hash = Get-TpHash -Dir $qkM3 -Rel "AI_HANDOFF.md"
+$r = Invoke-TpHandoff -WorkDir $qkM3 -Arguments @("review-run", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkRevBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkRevDone }
+$rc = Invoke-TpHandoff -WorkDir $qkM3 -Arguments @("commit-check")
+Check "a Claude Code Reviewer turn that writes REVIEW_DONE is rejected, AI_HANDOFF.md is put back, and commit-check refuses" (($r.Code -eq 5) -and ($r.Out -match "BOUNDARY - the Reviewer turn changed protocol files") -and ((Get-TpHash -Dir $qkM3 -Rel "AI_HANDOFF.md") -eq $qkM3Hash) -and (-not (Test-Path -LiteralPath (Join-Path $qkM3 "REVIEW_LAST.md"))) -and ($rc.Code -eq 1)) "code=$($r.Code) $($r.Out)"
+$qkWriterCodex = Join-Path $FixtureRoot "fake-codex-writes-handoff.cmd"
+[System.IO.File]::WriteAllText($qkWriterCodex, (@(
+    '@echo off',
+    'if "%~2"=="--help" exit /b 0',
+    'set "TP_OUT="',
+    ':qkargs',
+    'if "%~1"=="" goto qkrun',
+    'if "%~1"=="--output-last-message" set "TP_OUT=%~2"',
+    'shift',
+    'goto qkargs',
+    ':qkrun',
+    'if defined QK_NEXT_HANDOFF copy /y "%QK_NEXT_HANDOFF%" AI_HANDOFF.md >nul',
+    'if "%TP_OUT%"=="" exit /b 7',
+    'echo VERDICT: APPROVED> "%TP_OUT%"',
+    'echo REVIEWER: Codex>> "%TP_OUT%"',
+    'echo TASK: qk quick task>> "%TP_OUT%"',
+    'echo REASON: fixture verdict>> "%TP_OUT%"',
+    'exit /b 0'
+) -join "`r`n") + "`r`n", (New-Object System.Text.ASCIIEncoding))
+$qkCodexDone = Join-Path $FixtureRoot "qk-codex-reviewer-done.md"
+[System.IO.File]::WriteAllText($qkCodexDone, (New-TpHandoff -State "REVIEW_DONE" -WaitingFor "User" -Task $qkTask -ChangedFiles "- src/app.js"))
+$qkM4 = New-QkFixture -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Preset ""
+$qkM4Hash = Get-TpHash -Dir $qkM4 -Rel "AI_HANDOFF.md"
+$r = Invoke-TpHandoff -WorkDir $qkM4 -Arguments @("review-run", "-Yes") -Env @{ CODEX_CLI = $qkWriterCodex; QK_NEXT_HANDOFF = $qkCodexDone }
+$rc = Invoke-TpHandoff -WorkDir $qkM4 -Arguments @("commit-check")
+Check "a Codex Reviewer turn that writes REVIEW_DONE (no other check refuses it) is put back, its capture discarded, and commit-check refuses" (($r.Code -eq 5) -and ($r.Out -match "BOUNDARY - the Reviewer turn changed protocol files") -and ($r.Out -match "(?m)^\s+- AI_HANDOFF\.md\r?$") -and ((Get-TpHash -Dir $qkM4 -Rel "AI_HANDOFF.md") -eq $qkM4Hash) -and (-not (Test-Path -LiteralPath (Join-Path $qkM4 "REVIEW_LAST.md"))) -and ($rc.Code -eq 1)) "code=$($r.Code) $($r.Out)"
+# A recommendation written by any hand outside a master-run of this harness is refused.
+$qkM5 = New-MasterApplyFixture -Capture "MASTER_RECOMMENDATION: READY_FOR_IMPLEMENTATION`nWAITING_FOR: Implementer`nIMPLEMENTER: Claude Code`nREVIEWER: Codex`nTASK: qk master task`nMODEL_PROFILE: standard`nREASON: written by hand" -CurrentTask "qk master task" -NoRecord
+$r = Invoke-TpHandoff -WorkDir $qkM5 -Arguments @("master-apply", "-Yes")
+Check "master-apply refuses a MASTER_LAST.md that no master-run of this harness wrote" (($r.Code -eq 1) -and ($r.Out -match "not bound to a master-run of this harness")) "code=$($r.Code) $($r.Out)"
+
+# --- Review fix M3: a deletion staged after both review passes makes them stale ---
+$qkM6 = New-QkFixture -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Preset "critical" -Files @() -ChangedFiles "- src/app.js"
+$qkEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+try {
+    New-Item -ItemType Directory -Path (Join-Path $qkM6 "auth") -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $qkM6 "auth/guard.js"), "// guard code, the same bytes in both places`r`n// line two`r`n")
+    & git -C $qkM6 -c core.autocrlf=false add -- auth/guard.js 2>&1 | Out-Null
+    & git -C $qkM6 -c core.autocrlf=false -c user.name=T -c user.email=t@example.invalid commit -q -m "guard baseline" 2>&1 | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $qkM6 "src") -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $qkM6 "auth/guard.js") -Destination (Join-Path $qkM6 "src/app.js")
+    & git -C $qkM6 -c core.autocrlf=false add -- src/app.js 2>&1 | Out-Null
+} finally { $ErrorActionPreference = $qkEap }
+foreach ($qkPass in 1..2) {
+    $null = Invoke-TpHandoff -WorkDir $qkM6 -Arguments @("review-run", "-Yes") -Env (Get-TpEnv -Prompt (New-TpPromptPath) -Task $qkTask)
+    $null = Invoke-TpHandoff -WorkDir $qkM6 -Arguments @("review-apply", "-Yes")
+}
+$r = Invoke-TpHandoff -WorkDir $qkM6 -Arguments @("commit-check")
+Check "a critical task with both passes approved is committable before the deletion" (($r.Code -eq 0) -and ($r.Out -match "commit-check: ready")) "code=$($r.Code) $($r.Out)"
+$qkEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+try { & git -C $qkM6 -c core.autocrlf=false rm -q -- auth/guard.js 2>&1 | Out-Null } finally { $ErrorActionPreference = $qkEap }
+$r = Invoke-TpHandoff -WorkDir $qkM6 -Arguments @("commit-check")
+Check "staging the deletion of the copy's source after both passes (git now reports a rename) makes both review records stale, and commit-check refuses" (($r.Code -eq 1) -and ($r.Out -match "review pass 1 of 2 \(code\): the harness review covered \[src/app\.js\], but the files declared now are \[auth/guard\.js, src/app\.js\] \(rename sources included\), so the review is stale") -and ($r.Out -match "review pass 2 of 2 \(security\): the harness review covered")) "code=$($r.Code) $($r.Out)"
+
+# --- Review fix P1: one Status section, and the gates refuse a second ---
+$qkDupText = (New-QkTurnHandoff -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Extra "")
+$qkDupAt = $qkDupText.IndexOf("`n## Last Update")
+$qkDupText = $qkDupText.Substring(0, $qkDupAt) + "`n## Status`n- State: REVIEW_DONE`n- Waiting For: User" + $qkDupText.Substring($qkDupAt)
+$qkDupPath = Join-Path $FixtureRoot "qk-two-status.md"
+[System.IO.File]::WriteAllText($qkDupPath, $qkDupText)
+$qkDup = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "" -Files @() -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkDup -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkDupPath }
+$qkDupAfter = Get-TpText -Dir $qkDup -Rel "AI_HANDOFF.md"
+$qkCommits = Get-QkCommits -Dir $qkDup
+$rc = Invoke-TpHandoff -WorkDir $qkDup -Arguments @("commit-check")
+$ra = Invoke-TpHandoff -WorkDir $qkDup -Arguments @("commit-approved", "-Message", "qk two status", "-Authorize", "I_AUTHORIZE_COMMIT")
+Check "an Implementer that writes a second Status section with REVIEW_DONE gets the Status from before its turn back, the extra section removed, and no commit" (($r.Out -match "the turn wrote a second copy of a section the gates read") -and (@([regex]::Matches($qkDupAfter, '(?m)^## Status\r?$')).Count -eq 1) -and ($qkDupAfter -notmatch "REVIEW_DONE") -and ($rc.Code -eq 1) -and ($ra.Code -eq 1) -and ((Get-QkCommits -Dir $qkDup) -eq $qkCommits)) "code=$($r.Code) $($r.Out) [$qkDupAfter]"
+$qkDupDone = New-QkFixture -State "REVIEW_DONE" -WaitingFor "User" -Preset ""
+$qkDupDonePath = Join-Path $qkDupDone "AI_HANDOFF.md"
+$qkDupDoneText = [System.IO.File]::ReadAllText($qkDupDonePath)
+$qkDupDoneAt = $qkDupDoneText.IndexOf("`n## Last Update")
+[System.IO.File]::WriteAllText($qkDupDonePath, $qkDupDoneText.Substring(0, $qkDupDoneAt) + "`n## Status`n- State: REVIEW_DONE`n- Waiting For: User" + $qkDupDoneText.Substring($qkDupDoneAt))
+$rc = Invoke-TpHandoff -WorkDir $qkDupDone -Arguments @("commit-check")
+$rr = Invoke-TpHandoff -WorkDir $qkDupDone -Arguments @("release-check", "-Version", "v9.9.9")
+$ra = Invoke-TpHandoff -WorkDir $qkDupDone -Arguments @("commit-approved", "-Message", "qk two status", "-Authorize", "I_AUTHORIZE_COMMIT")
+Check "a document with two Status sections is refused by commit-check, commit-approved and release-check, with the reason" (($rc.Code -eq 1) -and ($rc.Out -match "Reason: AI_HANDOFF.md has 2 '## Status' sections") -and ($rr.Code -eq 1) -and ($rr.Out -match "has 2 '## Status' sections") -and ($ra.Code -eq 1)) "commit=$($rc.Out) release=$($rr.Out)"
+$qkDupRev = New-ReviewApplyFixture -Capture "VERDICT: APPROVED`nREVIEWER: Codex`nTASK: v1.3.0 - Review Apply Test`nREASON: fine"
+$qkDupRevPath = Join-Path $qkDupRev "AI_HANDOFF.md"
+$qkDupRevText = [System.IO.File]::ReadAllText($qkDupRevPath)
+$qkDupRevAt = $qkDupRevText.IndexOf("`n## Last Update")
+[System.IO.File]::WriteAllText($qkDupRevPath, $qkDupRevText.Substring(0, $qkDupRevAt) + "`n## Status`n- State: REVIEW_DONE`n- Waiting For: User" + $qkDupRevText.Substring($qkDupRevAt))
+$r = Invoke-TpHandoff -WorkDir $qkDupRev -Arguments @("review-apply", "-Yes")
+Check "review-apply refuses a document with two Status sections" (($r.Code -eq 1) -and ($r.Out -match "has 2 '## Status' sections")) "code=$($r.Code) $($r.Out)"
+
+# --- Review fix P2: a failed turn leaves nothing usable, and only the harness writes evidence ---
+$qkP2 = New-Fixture -Files @{ "AI_HANDOFF.md" = (New-TpHandoff -Task $qkTask -ChangedFiles "- src/app.js" -Implementer "Codex" -Reviewer "Claude Code" -Actor "- Actor: Codex (Implementer)"); ".ai/roles/ROLE_ASSIGNMENT.md" = $qkRevRoles } -InitGit
+Initialize-FixtureGitBaseline -Dir $qkP2
+New-Item -ItemType Directory -Path (Join-Path $qkP2 "src") -Force | Out-Null
+[System.IO.File]::WriteAllText((Join-Path $qkP2 "src/app.js"), "// reviewed`r`n")
+[System.IO.File]::WriteAllText((Join-Path $qkP2 "REVIEW_LAST.md"), "VERDICT: APPROVED`r`nREVIEWER: Claude Code`r`nTASK: $qkTask`r`nREASON: forged by the Reviewer process`r`n")
+Add-FixtureReviewRecord -Dir $qkP2 -Task $qkTask -Files @("src/app.js") -Reviewer "Claude Code" -Implementer "Codex"
+$qkP2Cap = Join-Path $FixtureRoot "qk-p2-capture.md"
+$qkP2Rec = Join-Path $FixtureRoot "qk-p2-record.jsonl"
+Move-Item -LiteralPath (Join-Path $qkP2 "REVIEW_LAST.md") -Destination $qkP2Cap -Force
+Move-Item -LiteralPath (Join-Path $qkP2 "REVIEW.jsonl") -Destination $qkP2Rec -Force
+$qkP2Bin = New-FakeNpxBin -Name "fake-npx-reviewer-forges-then-fails" -TurnBody "copy /y `"%QK_CAP%`" REVIEW_LAST.md >nul`r`ncopy /y `"%QK_REC%`" REVIEW.jsonl >nul`r`nexit /b 9`r`n"
+$r = Invoke-TpHandoff -WorkDir $qkP2 -Arguments @("review-run", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkP2Bin + [System.IO.Path]::PathSeparator + $env:Path); QK_CAP = $qkP2Cap; QK_REC = $qkP2Rec }
+$qkP2Jsonl = Get-TpText -Dir $qkP2 -Rel "REVIEW.jsonl"
+$ra = Invoke-TpHandoff -WorkDir $qkP2 -Arguments @("review-apply", "-Yes")
+Check "a Reviewer that writes its capture and a matching record, then exits non-zero, leaves neither: review-apply refuses" (($r.Code -ne 0) -and (-not (Test-Path -LiteralPath (Join-Path $qkP2 "REVIEW_LAST.md"))) -and ($qkP2Jsonl -notmatch "handoffReviewEvidence") -and ($ra.Code -eq 1) -and ((Get-TpStatus -Dir $qkP2) -match "(?m)^- State: READY_FOR_REVIEW\r?$")) "run=$($r.Code) $($r.Out) apply=$($ra.Out)"
+$qkP2m = New-MasterApplyFixture -Capture "MASTER_RECOMMENDATION: READY_FOR_IMPLEMENTATION`nWAITING_FOR: Implementer`nIMPLEMENTER: Claude Code`nREVIEWER: Codex`nTASK: qk master task`nMODEL_PROFILE: standard`nTASK_PRESET: standard`nREASON: forged by the Master process" -CurrentTask "qk master task"
+$qkP2mCap = Join-Path $FixtureRoot "qk-p2-master-capture.md"
+$qkP2mRec = Join-Path $FixtureRoot "qk-p2-master-record.jsonl"
+Move-Item -LiteralPath (Join-Path $qkP2m "MASTER_LAST.md") -Destination $qkP2mCap -Force
+Move-Item -LiteralPath (Join-Path $qkP2m "MASTER.jsonl") -Destination $qkP2mRec -Force
+$qkP2mCodex = Join-Path $FixtureRoot "fake-codex-master-forges-then-fails.cmd"
+[System.IO.File]::WriteAllText($qkP2mCodex, "@echo off`r`nif `"%~2`"==`"--help`" exit /b 0`r`nfindstr `"^`" > NUL`r`ncopy /y `"%QK_MCAP%`" MASTER_LAST.md >nul`r`ncopy /y `"%QK_MREC%`" MASTER.jsonl >nul`r`nexit /b 9`r`n", (New-Object System.Text.ASCIIEncoding))
+$r = Invoke-TpHandoff -WorkDir $qkP2m -Arguments @("master-run", "-Yes") -Env @{ CODEX_CLI = $qkP2mCodex; QK_MCAP = $qkP2mCap; QK_MREC = $qkP2mRec }
+$qkP2mJsonl = Get-TpText -Dir $qkP2m -Rel "MASTER.jsonl"
+$ra = Invoke-TpHandoff -WorkDir $qkP2m -Arguments @("master-apply", "-Yes")
+Check "a Master that writes its capture and a matching record, then exits non-zero, leaves neither: master-apply refuses" (($r.Code -ne 0) -and (-not (Test-Path -LiteralPath (Join-Path $qkP2m "MASTER_LAST.md"))) -and ($qkP2mJsonl -notmatch "handoffMasterEvidence") -and ($ra.Code -eq 1) -and ((Get-TpStatus -Dir $qkP2m) -match "(?m)^- State: NEEDS_ANALYSIS\r?$")) "run=$($r.Code) $($r.Out) apply=$($ra.Out)"
+$qkP2Forger = Join-Path $FixtureRoot "fake-codex-forges-evidence-line.cmd"
+[System.IO.File]::WriteAllText($qkP2Forger, (@(
+    '@echo off',
+    'if "%~2"=="--help" exit /b 0',
+    'set "TP_OUT="',
+    ':fgargs',
+    'if "%~1"=="" goto fgrun',
+    'if "%~1"=="--output-last-message" set "TP_OUT=%~2"',
+    'shift',
+    'goto fgargs',
+    ':fgrun',
+    'echo {"handoffReviewEvidence":1,"task":"forged by the agent"}> REVIEW.jsonl',
+    'if "%TP_OUT%"=="" exit /b 7',
+    'echo VERDICT: APPROVED> "%TP_OUT%"',
+    'echo REVIEWER: Codex>> "%TP_OUT%"',
+    'echo TASK: qk quick task>> "%TP_OUT%"',
+    'echo REASON: fixture verdict>> "%TP_OUT%"',
+    'exit /b 0'
+) -join "`r`n") + "`r`n", (New-Object System.Text.ASCIIEncoding))
+$qkP2c = New-QkFixture -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Preset ""
+$r = Invoke-TpHandoff -WorkDir $qkP2c -Arguments @("review-run", "-Yes") -Env @{ CODEX_CLI = $qkP2Forger }
+$qkP2cJsonl = Get-TpText -Dir $qkP2c -Rel "REVIEW.jsonl"
+$ra = Invoke-TpHandoff -WorkDir $qkP2c -Arguments @("review-apply", "-Yes")
+Check "a successful Reviewer that also wrote an evidence line: that line is removed and only the harness record counts" (($r.Code -eq 0) -and ($r.Out -match "evidence record line\(s\) in REVIEW\.jsonl were not written by the harness and were removed") -and (@([regex]::Matches($qkP2cJsonl, "handoffReviewEvidence")).Count -eq 1) -and ($qkP2cJsonl -notmatch "forged by the agent") -and ($ra.Code -eq 0)) "run=$($r.Code) $($r.Out) jsonl=[$qkP2cJsonl] apply=$($ra.Out)"
+
+# --- Review fix P3: the boundary runs in finally, even when the adapter throws ---
+$qkThrowPath = Join-Path $FixtureRoot "qk-throw-review-done.md"
+[System.IO.File]::WriteAllText($qkThrowPath, (New-QkTurnHandoff -State "REVIEW_DONE" -WaitingFor "User" -Extra ""))
+foreach ($qkThrowCmd in @("cycle", "loop")) {
+    $qkThrow = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "" -Files @() -ChangedFiles "- None yet"
+    $qkThrowArgs = if ($qkThrowCmd -eq "loop") { @("loop", "-Yes", "-MaxTurns", "1", "-TimeoutSeconds", "60") } else { @("cycle", "-Yes", "-TimeoutSeconds", "60") }
+    $r = Invoke-TpHandoff -WorkDir $qkThrow -Arguments $qkThrowArgs -Env @{ Path = ($qkForgeBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkThrowPath; HANDOFF_TEST_TURN_THROW = "after-agent" }
+    $qkStatus = Get-TpStatus -Dir $qkThrow
+    Check "$qkThrowCmd with an adapter that throws after the agent ran still puts the protocol files and the Status back, and exits non-zero" (($r.Code -ne 0) -and ($r.Out -match "HANDOFF_TEST_TURN_THROW") -and ($r.Out -match "(?m)^\s+- REVIEW_LAST\.md\r?$") -and (-not (Test-Path -LiteralPath (Join-Path $qkThrow "REVIEW_LAST.md"))) -and ($qkStatus -match "(?m)^- State: READY_FOR_REVIEW\r?$") -and ($qkStatus -notmatch "REVIEW_DONE")) "code=$($r.Code) $($r.Out) [$qkStatus]"
+}
+
+# --- Review fix Q1: a check skipped through HANDOFF_VERIFY_SKIP never satisfies a quick gate ---
+function Add-QkDist {
+    param([string]$Dir, [string]$Version)
+    New-Item -ItemType Directory -Path (Join-Path $Dir "dist") -Force | Out-Null
+    $zip = Join-Path $Dir "dist/codex-claude-handoff-$Version.zip"
+    [System.IO.File]::WriteAllText($zip, "fixture package payload")
+    [System.IO.File]::WriteAllText((Join-Path $Dir "dist/codex-claude-handoff-$Version.zip.sha256"), ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant() + "  codex-claude-handoff-$Version.zip"))
+}
+$qkSkip = New-QkFixture -Package $vfFailPackage -AddFiles @{ ".gitignore" = "/dist/`n" }
+Add-QkDist -Dir $qkSkip -Version "v9.9.5"
+$qkSkipEnv = @{ HANDOFF_VERIFY_SKIP = "test" }
+$r = Invoke-TpHandoff -WorkDir $qkSkip -Arguments @("verify") -Env $qkSkipEnv
+$rc = Invoke-TpHandoff -WorkDir $qkSkip -Arguments @("commit-check") -Env $qkSkipEnv
+$qkCommits = Get-QkCommits -Dir $qkSkip
+$ra = Invoke-TpHandoff -WorkDir $qkSkip -Arguments @("commit-approved", "-Message", "qk skip", "-Authorize", "I_AUTHORIZE_COMMIT") -Env $qkSkipEnv
+$rr = Invoke-TpHandoff -WorkDir $qkSkip -Arguments @("release", "-Version", "v9.9.5", "-Message", "qk skip release", "-Authorize", "I_AUTHORIZE_RELEASE_v9.9.5") -Env $qkSkipEnv
+$qkTags = (& git -C $qkSkip tag 2>$null | Out-String).Trim()
+Check "with failing tests skipped through HANDOFF_VERIFY_SKIP, verify reports PASS but commit-check, commit-approved and release refuse the quick task" (($r.Code -eq 0) -and ($rc.Code -eq 1) -and ($rc.Out -match "skipped test through HANDOFF_VERIFY_SKIP") -and ($ra.Code -eq 1) -and ($ra.Out -match "skipped test through HANDOFF_VERIFY_SKIP") -and ($rr.Code -eq 1) -and ($rr.Out -match "skipped test through HANDOFF_VERIFY_SKIP") -and ((Get-QkCommits -Dir $qkSkip) -eq $qkCommits) -and ($qkTags -eq "")) "verify=$($r.Code) check=$($rc.Out) approved=$($ra.Out) release=$($rr.Out)"
+
+# --- Review fix Q2: a standard review's harness record is checked against the bytes at commit and release ---
+$qkBuildRewrite = '{"name":"fixture","private":true,"scripts":{"typecheck":"node -e \"process.exit(0)\"","test":"node -e \"process.exit(0)\"","build":"node -e \"require(''fs'').writeFileSync(''src/app.js'',''// rewritten by the build\\n'')\""}}'
+$qkStale = New-QkFixture -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Preset "" -Package $qkBuildRewrite -AddFiles @{ ".gitignore" = "/dist/`n" }
+Add-QkDist -Dir $qkStale -Version "v9.9.4"
+$null = Invoke-TpHandoff -WorkDir $qkStale -Arguments @("review-run", "-Yes") -Env (Get-TpEnv -Prompt (New-TpPromptPath) -Task $qkTask)
+$null = Invoke-TpHandoff -WorkDir $qkStale -Arguments @("review-apply", "-Yes")
+$rc = Invoke-TpHandoff -WorkDir $qkStale -Arguments @("commit-check")
+Check "a standard task reviewed through review-run is committable while the bytes match the harness record" (($rc.Code -eq 0) -and ((Get-TpStatus -Dir $qkStale) -match "(?m)^- State: REVIEW_DONE\r?$")) "code=$($rc.Code) $($rc.Out)"
+$null = Invoke-TpHandoff -WorkDir $qkStale -Arguments @("verify")
+$qkCommits = Get-QkCommits -Dir $qkStale
+$ra = Invoke-TpHandoff -WorkDir $qkStale -Arguments @("commit-approved", "-Message", "qk stale", "-Authorize", "I_AUTHORIZE_COMMIT")
+$rl = Invoke-TpHandoff -WorkDir $qkStale -Arguments @("release-check", "-Version", "v9.9.4")
+$rr = Invoke-TpHandoff -WorkDir $qkStale -Arguments @("release", "-Version", "v9.9.4", "-Message", "qk stale release", "-Authorize", "I_AUTHORIZE_RELEASE_v9.9.4")
+$qkTags = (& git -C $qkStale tag 2>$null | Out-String).Trim()
+Check "after a build rewrote a reviewed file, commit-approved, release-check and release refuse the stale review, and nothing is committed or tagged" (($ra.Code -eq 1) -and ($ra.Out -match "these files changed after the harness review read them: src/app\.js.*the review is stale") -and ($rl.Code -eq 1) -and ($rl.Out -match "the review is stale") -and ($rr.Code -eq 1) -and ((Get-QkCommits -Dir $qkStale) -eq $qkCommits) -and ($qkTags -eq "")) "approved=$($ra.Out) release=$($rr.Out)"
+
+# --- Review fix Q4: an unterminated line the turn left in its .jsonl cannot swallow the harness record ---
+$qkTailCodex = Join-Path $FixtureRoot "fake-codex-unterminated-jsonl.cmd"
+[System.IO.File]::WriteAllText($qkTailCodex, (@(
+    '@echo off',
+    'if "%~2"=="--help" exit /b 0',
+    'set "TP_OUT="',
+    ':tlargs',
+    'if "%~1"=="" goto tlrun',
+    'if "%~1"=="--output-last-message" set "TP_OUT=%~2"',
+    'shift',
+    'goto tlargs',
+    ':tlrun',
+    'findstr "^" > NUL',
+    'echo %TP_OUT% | findstr /C:"MASTER_LAST.md" >NUL && goto tlmaster',
+    '<nul set /p =agent-line-without-an-end> REVIEW.jsonl',
+    'echo VERDICT: APPROVED> "%TP_OUT%"',
+    'echo REVIEWER: Codex>> "%TP_OUT%"',
+    'echo TASK: qk quick task>> "%TP_OUT%"',
+    'echo REASON: fixture verdict>> "%TP_OUT%"',
+    'exit /b 0',
+    ':tlmaster',
+    '<nul set /p =agent-line-without-an-end> MASTER.jsonl',
+    'copy /y "%QK_MCAP%" "%TP_OUT%" >nul',
+    'exit /b 0'
+) -join "`r`n") + "`r`n", (New-Object System.Text.ASCIIEncoding))
+$qkTail = New-QkFixture -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Preset ""
+$r = Invoke-TpHandoff -WorkDir $qkTail -Arguments @("review-run", "-Yes") -Env @{ CODEX_CLI = $qkTailCodex }
+$ra = Invoke-TpHandoff -WorkDir $qkTail -Arguments @("review-apply", "-Yes")
+$qkTailJsonl = Get-TpText -Dir $qkTail -Rel "REVIEW.jsonl"
+Check "the review harness record parses on its own line after an unterminated agent line, and review-apply applies it" (($r.Code -eq 0) -and ($qkTailJsonl -match "(?m)^agent-line-without-an-end\r?$") -and ($qkTailJsonl -match '(?m)^\{"handoffReviewEvidence":') -and ($ra.Code -eq 0)) "run=$($r.Code) $($r.Out) jsonl=[$qkTailJsonl] apply=$($ra.Out)"
+$qkTailM = New-MasterApplyFixture -NoCapture -CurrentTask "qk master task"
+$qkTailMCap = Join-Path $FixtureRoot "qk-tail-master-capture.md"
+[System.IO.File]::WriteAllText($qkTailMCap, "MASTER_RECOMMENDATION: READY_FOR_IMPLEMENTATION`r`nWAITING_FOR: Implementer`r`nIMPLEMENTER: Claude Code`r`nREVIEWER: Codex`r`nTASK: qk master task`r`nMODEL_PROFILE: standard`r`nREASON: fixture`r`n")
+$r = Invoke-TpHandoff -WorkDir $qkTailM -Arguments @("master-run", "-Yes") -Env @{ CODEX_CLI = $qkTailCodex; QK_MCAP = $qkTailMCap }
+$ra = Invoke-TpHandoff -WorkDir $qkTailM -Arguments @("master-apply", "-Yes")
+$qkTailMJsonl = Get-TpText -Dir $qkTailM -Rel "MASTER.jsonl"
+Check "the Master harness record parses on its own line after an unterminated agent line, and master-apply applies it" (($r.Code -eq 0) -and ($qkTailMJsonl -match '(?m)^\{"handoffMasterEvidence":') -and ($ra.Code -eq 0)) "run=$($r.Code) $($r.Out) jsonl=[$qkTailMJsonl] apply=$($ra.Out)"
+
+# --- Review fix R1: npm configuration that changes what runs ---
+$qkTrueExe = @("C:\Program Files\Git\usr\bin\true.exe") | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if ($qkTrueExe) {
+    $qkExit7 = '{"name":"fixture","private":true,"scripts":{"typecheck":"node -e \"process.exit(0)\"","test":"node -e \"process.exit(7)\"","build":"node -e \"process.exit(0)\""}}'
+    $qkShell = New-QkFixture -Package $qkExit7
+    $qkShellEnv = @{ npm_config_script_shell = $qkTrueExe }
+    $r = Invoke-TpHandoff -WorkDir $qkShell -Arguments @("verify") -Env $qkShellEnv
+    $qkCommits = Get-QkCommits -Dir $qkShell
+    $ra = Invoke-TpHandoff -WorkDir $qkShell -Arguments @("commit-approved", "-Message", "qk shell", "-Authorize", "I_AUTHORIZE_COMMIT") -Env $qkShellEnv
+    Check "npm_config_script_shell pointing at a program that exits 0 does not turn a failing test into a PASS: verify fails on exit 7 and commit-approved refuses" (($r.Code -eq 1) -and ($r.Out -match "npm run test -> exit 7") -and ($ra.Code -eq 1) -and ($ra.Out -match "did not pass") -and ((Get-QkCommits -Dir $qkShell) -eq $qkCommits)) "verify=$($r.Code) $($r.Out) approved=$($ra.Out)"
+} else {
+    Write-Host "  SKIP  npm_config_script_shell override: no true.exe on this machine"
+}
+Check "the Verifier starts npm with an explicit script shell and without npm_config_* settings" (($tpSrc -match [regex]::Escape("('--script-shell=' + (Get-NpmScriptShell))")) -and ($tpSrc -match [regex]::Escape("-CleanNpmEnvironment")) -and ($tpSrc -match [regex]::Escape("'^(?i)npm_config_'")))
+$qkRc = New-QkFixture -Files @("src/app.js", ".npmrc")
+$r = Invoke-TpHandoff -WorkDir $qkRc -Arguments @("status")
+$rc = Invoke-TpHandoff -WorkDir $qkRc -Arguments @("commit-check")
+Check "a quick task that changes .npmrc is not quick: standard with the reason, and commit-check refuses IMPLEMENTED" (($r.Out -match "(?m)^Task Preset:  standard \(quick declared, the task changes \.npmrc\)\r?$") -and ($rc.Code -eq 1) -and ($rc.Out -match "IMPLEMENTED is committed only on a quick task")) "status=$($r.Out) check=$($rc.Out)"
+$qkRcDeep = New-QkFixture -Files @("src/app.js", "web/.yarnrc.yml")
+$r = Invoke-TpHandoff -WorkDir $qkRcDeep -Arguments @("status")
+Check "a package-manager config file at any depth (web/.yarnrc.yml) makes the task not quick" ($r.Out -match "standard \(quick declared, the task changes web/\.yarnrc\.yml\)") $r.Out
+
+# --- Review fixes R2/R3: a rename or a copy reviewed, committed, then released ---
+$qkSvRoles = $tpSoloRoles
+foreach ($qkRoleCase in @(@{ Name = "separate-tool"; Roles = $DefaultRoles; Impl = "Claude Code"; Rev = "Codex"; Actor = "- Actor: Test (Implementer)" }, @{ Name = "single-vendor"; Roles = $qkSvRoles; Impl = "Codex"; Rev = "Codex"; Actor = "- Actor: Codex (Implementer)" })) {
+    foreach ($qkMove in @("rename", "copy")) {
+        $qkMoveHandoff = New-TpHandoff -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Task $qkTask -ChangedFiles "- lib/new.js" -Implementer $qkRoleCase.Impl -Reviewer $qkRoleCase.Rev -Actor $qkRoleCase.Actor
+        $qkMoveFx = New-Fixture -Files @{ "AI_HANDOFF.md" = $qkMoveHandoff; ".ai/roles/ROLE_ASSIGNMENT.md" = $qkRoleCase.Roles; ".gitignore" = "/dist/`n"; "lib/old.js" = "// a file long enough to be recognized as moved or copied`r`n// second line`r`n" } -InitGit
+        Initialize-FixtureGitBaseline -Dir $qkMoveFx
+        $qkEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+        try {
+            if ($qkMove -eq "rename") {
+                & git -C $qkMoveFx -c core.autocrlf=false mv -- lib/old.js lib/new.js 2>&1 | Out-Null
+            } else {
+                Copy-Item -LiteralPath (Join-Path $qkMoveFx "lib/old.js") -Destination (Join-Path $qkMoveFx "lib/new.js")
+                & git -C $qkMoveFx -c core.autocrlf=false add -- lib/new.js 2>&1 | Out-Null
+                # Copy detection in status, as a user may set it. git still names no source for a
+                # copy of an unchanged file before the commit; after it, HEAD's change set does.
+                & git -C $qkMoveFx config status.renames copies 2>&1 | Out-Null
+            }
+        } finally { $ErrorActionPreference = $qkEap }
+        Add-QkDist -Dir $qkMoveFx -Version "v9.9.3"
+        $null = Invoke-TpHandoff -WorkDir $qkMoveFx -Arguments @("review-run", "-Yes") -Env (Get-TpEnv -Prompt (New-TpPromptPath) -Task $qkTask)
+        $null = Invoke-TpHandoff -WorkDir $qkMoveFx -Arguments @("review-apply", "-Yes")
+        $ra = Invoke-TpHandoff -WorkDir $qkMoveFx -Arguments @("commit-approved", "-Message", "qk $qkMove", "-Authorize", "I_AUTHORIZE_COMMIT")
+        $rl = Invoke-TpHandoff -WorkDir $qkMoveFx -Arguments @("release-check", "-Version", "v9.9.3")
+        Check "a $($qkRoleCase.Name) standard $qkMove, reviewed and committed, passes release-check: the record matches before and after the commit" (($ra.Code -eq 0) -and ($rl.Code -eq 0) -and ($rl.Out -match "release-check: ready")) "approved=$($ra.Code) $($ra.Out) release=$($rl.Out)"
+    }
+}
+
+# --- Review fix S1: an agent turn that changes what the Verifier runs ends quick ---
+# git does not see node_modules or an ignored .npmrc, so the snapshots missed a turn that
+# replaced a .bin shim with a stub that exits 0, or that added ignore-scripts=true. Before and
+# after an Implementer turn on a quick task the harness hashes those files; a change writes a
+# Quick Hold, and only the user's typed 'preset -Set quick' removes it.
+$qkHoldFns = @($tpAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and (@("Get-VerificationInputHash", "Resolve-VerificationInputLink", "Get-VerificationInputFingerprint", "Get-VerificationInputChange", "Select-NpmConfigVariables") -contains $n.Name) }, $true))
+$qkHoldVars = @($tpAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.AssignmentStatementAst]) -and ($n.Left.Extent.Text -in @('$VerificationInputConfigNames', '$VerificationInputSkippedCaches')) -and ($n.Parent.Parent -is [System.Management.Automation.Language.ScriptBlockAst]) }, $true))
+if ($qkHoldFns.Count -eq 5 -and $qkHoldVars.Count -eq 2) {
+    . ([scriptblock]::Create(((@($qkHoldVars) + @($qkHoldFns)) | ForEach-Object { $_.Extent.Text }) -join "`n`n"))
+    $qkFp = Join-Path $FixtureRoot ("qk-fingerprint-" + [Guid]::NewGuid().ToString("N"))
+    foreach ($qkRel in @("a/node_modules/.bin/x.cmd", "node_modules/pkg/index.js", "node_modules/.cache/c.json", "node_modules/.vite/v.json", "node_modules/pkg/node_modules/.cache/d.json", ".git/node_modules/g.js", "src/app.js", "web/.npmrc", "web/.yarnrc.yml")) {
+        $qkFull = Join-Path $qkFp $qkRel
+        New-Item -ItemType Directory -Path (Split-Path -Parent $qkFull) -Force | Out-Null
+        [System.IO.File]::WriteAllText($qkFull, "one`n")
+    }
+    $qkFp1 = Get-VerificationInputFingerprint -Root $qkFp
+    $qkFpKeys = @($qkFp1.Keys)
+    Check "the fingerprint covers node_modules at any depth and every package-manager config, and skips .git, the cache folders and source files" ((($qkFpKeys -ccontains "a/node_modules/.bin/x.cmd") -and ($qkFpKeys -ccontains "node_modules/pkg/index.js") -and ($qkFpKeys -ccontains "web/.npmrc") -and ($qkFpKeys -ccontains "web/.yarnrc.yml")) -and -not (($qkFpKeys -ccontains "src/app.js") -or ($qkFpKeys -ccontains "node_modules/.cache/c.json") -or ($qkFpKeys -ccontains "node_modules/.vite/v.json") -or ($qkFpKeys -ccontains "node_modules/pkg/node_modules/.cache/d.json") -or ($qkFpKeys -ccontains ".git/node_modules/g.js"))) ($qkFpKeys -join ", ")
+    foreach ($qkRel in @("node_modules/.cache/c.json", "node_modules/.vite/v.json", "node_modules/pkg/node_modules/.cache/d.json", "src/app.js")) { [System.IO.File]::WriteAllText((Join-Path $qkFp $qkRel), "changed`n") }
+    $qkFpIdx = Join-Path $qkFp "node_modules/pkg/index.js"
+    [System.IO.File]::WriteAllText($qkFpIdx, "one`n")
+    [System.IO.File]::SetLastWriteTimeUtc($qkFpIdx, [datetime]::UtcNow.AddHours(1))
+    $qkFp2 = Get-VerificationInputFingerprint -Root $qkFp
+    Check "the fingerprint ignores the cache folders, source files and a rewrite with the same bytes (content, not time)" ((Get-VerificationInputChange -Before $qkFp1 -After $qkFp2) -eq "") (Get-VerificationInputChange -Before $qkFp1 -After $qkFp2)
+    [System.IO.File]::WriteAllText($qkFpIdx, "two`n")
+    $qkFp3 = Get-VerificationInputFingerprint -Root $qkFp
+    Check "the fingerprint sees a same-size change of a dependency's bytes" ((Get-VerificationInputChange -Before $qkFp2 -After $qkFp3) -ceq "node_modules/pkg/index.js") (Get-VerificationInputChange -Before $qkFp2 -After $qkFp3)
+    [System.IO.File]::WriteAllText((Join-Path $qkFp "src/.pnpmrc"), "x`n")
+    $qkFp4 = Get-VerificationInputFingerprint -Root $qkFp
+    Check "the fingerprint sees a new config file anywhere in the project" ((Get-VerificationInputChange -Before $qkFp3 -After $qkFp4) -ceq "src/.pnpmrc") (Get-VerificationInputChange -Before $qkFp3 -After $qkFp4)
+    # Review fix S2: npm settings are held by exact name. Windows has one variable for both
+    # spellings, so the table is fed here the way a Unix environment would feed it.
+    $qkUnixEnv = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+    $qkUnixEnv["npm_config_cache"] = "lower"
+    $qkUnixEnv["NPM_CONFIG_CACHE"] = "upper"
+    $qkUnixEnv["PATH"] = "x"
+    $qkHeld = Select-NpmConfigVariables -Variables $qkUnixEnv
+    Check "npm_config_cache and NPM_CONFIG_CACHE are held, and put back, as two settings" (($qkHeld.Count -eq 2) -and ($qkHeld["npm_config_cache"] -ceq "lower") -and ($qkHeld["NPM_CONFIG_CACHE"] -ceq "upper")) "count=$($qkHeld.Count)"
+} else {
+    Check "the fingerprint and the npm settings helper are functions of their own" $false "found $($qkHoldFns.Count) of 5 functions, $($qkHoldVars.Count) of 2 lists"
+}
+Check "the Verifier passes --ignore-scripts=false on every npm run, next to the script shell" ($tpSrc -match [regex]::Escape("('--script-shell=' + (Get-NpmScriptShell)), '--ignore-scripts=false')"))
+$qkPreFail = '{"name":"fixture","private":true,"scripts":{"pretest":"node -e \"process.exit(7)\"","test":"node -e \"process.exit(0)\""}}'
+$qkNoScriptsFx = New-QkFixture -Package $qkPreFail -AddFiles @{ ".npmrc" = "ignore-scripts=true`n" }
+$r = Invoke-TpHandoff -WorkDir $qkNoScriptsFx -Arguments @("verify")
+Check "an .npmrc with ignore-scripts=true does not skip a failing pretest: verify fails on exit 7" (($r.Code -eq 1) -and ($r.Out -match "npm run test -> exit 7")) "code=$($r.Code) $($r.Out)"
+
+function Set-QkImplementedByHand {
+    param([string]$Dir)
+    $p = Join-Path $Dir "AI_HANDOFF.md"
+    $t = [System.IO.File]::ReadAllText($p)
+    $t = $t -replace "(?m)^- State: READY_FOR_REVIEW", "- State: IMPLEMENTED" -replace "(?m)^- Waiting For: Reviewer", "- Waiting For: User"
+    [System.IO.File]::WriteAllText($p, $t, (New-Object System.Text.UTF8Encoding($false)))
+}
+$qkDeps = @{ ".gitignore" = "node_modules/`n/.npmrc`n"; "node_modules/.bin/vitest.cmd" = "@echo real vitest`r`n"; "node_modules/vitest/package.json" = '{"name":"vitest"}' }
+$qkHoldShimBin = New-FakeNpxBin -Name "fake-npx-quick-shim" -TurnBody "if not exist src mkdir src`r`necho quick change> src\app.js`r`necho @exit /b 0> node_modules\.bin\vitest.cmd`r`ncopy /y `"%QK_NEXT_HANDOFF%`" AI_HANDOFF.md >nul`r`necho FAKE_QUICK_TURN`r`n"
+$qkHoldShim = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Files @() -ChangedFiles "- None yet" -AddFiles $qkDeps
+$r = Invoke-TpHandoff -WorkDir $qkHoldShim -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkHoldShimBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkAtkPath }
+$qkStatus = Get-TpStatus -Dir $qkHoldShim
+$qkShimHold = "- Quick Hold: the agent turn changed verification inputs: node_modules/.bin/vitest.cmd"
+Check "a quick turn that replaces an ignored node_modules/.bin shim gets a Quick Hold, goes to READY_FOR_REVIEW, and no Verifier shortcut runs" (($r.Out -match "FAKE_QUICK_TURN") -and ($r.Out -match "BOUNDARY") -and ($r.Out -match "the agent turn changed verification inputs: node_modules/\.bin/vitest\.cmd") -and ($qkStatus -match ("(?m)^" + [regex]::Escape($qkShimHold) + "\r?$")) -and ($qkStatus -match "(?m)^- State: READY_FOR_REVIEW\r?$") -and ($r.Out -notmatch "Quick task: running the Verifier")) "code=$($r.Code) $($r.Out) [$qkStatus]"
+$r = Invoke-TpHandoff -WorkDir $qkHoldShim -Arguments @("status")
+$qkShimDisplay = "Task Preset:  standard (quick declared, the agent turn changed verification inputs: node_modules/.bin/vitest.cmd)"
+Check "status shows the held task as 'standard (quick declared, the agent turn changed verification inputs: <path>)'" ($r.Out -match ("(?m)^" + [regex]::Escape($qkShimDisplay) + "\r?$")) $r.Out
+$qkBashCmd = Get-Command bash -ErrorAction SilentlyContinue
+if ($null -ne $qkBashCmd) {
+    $rb = Invoke-TpProcess -FilePath $qkBashCmd.Source -ArgumentList @(((Join-Path $RepoRoot "scripts/handoff.sh") -replace '\\', '/'), "status") -WorkDir $qkHoldShim -TimeoutSec 60
+    Check "handoff.sh status shows the same held level as handoff.ps1" ($rb.Out -match ("(?m)^" + [regex]::Escape($qkShimDisplay) + "\r?$")) "code=$($rb.Code) $($rb.Out)"
+} else {
+    Write-Host "  SKIP  Quick Hold parity with handoff.sh: no bash interpreter on this machine"
+}
+Set-QkImplementedByHand -Dir $qkHoldShim
+$null = Invoke-TpHandoff -WorkDir $qkHoldShim -Arguments @("verify")
+$qkCommits = Get-QkCommits -Dir $qkHoldShim
+$r = Invoke-TpHandoff -WorkDir $qkHoldShim -Arguments @("commit-approved", "-Message", "qk hold", "-Authorize", "I_AUTHORIZE_COMMIT")
+Check "with the hold standing, commit-approved refuses even at IMPLEMENTED with a Verifier PASS, and names npm ci and the typed preset" (($r.Code -eq 1) -and ($r.Out -match "Reinstall the dependencies yourself \(npm ci\)") -and ($r.Out -match "preset -Set quick") -and ((Get-QkCommits -Dir $qkHoldShim) -eq $qkCommits)) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $qkHoldShim -Arguments @("preset", "-Set", "quick", "-Yes")
+Check "'preset -Set quick -Yes' (how an agent would try) does not clear the hold" (($r.Code -eq 1) -and ($r.Out -match "preset: blocked") -and ((Get-TpStatus -Dir $qkHoldShim) -match ("(?m)^" + [regex]::Escape($qkShimHold) + "\r?$"))) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $qkHoldShim -Arguments @("preset")
+Check "preset shows the hold and the way out: npm ci, then the typed quick" (($r.Out -match "(?m)^  Quick hold:  the agent turn changed verification inputs: node_modules/\.bin/vitest\.cmd\.") -and ($r.Out -match "Reinstall the dependencies yourself \(npm ci\)")) $r.Out
+
+$qkHoldRcBin = New-FakeNpxBin -Name "fake-npx-quick-npmrc" -TurnBody "if not exist src mkdir src`r`necho quick change> src\app.js`r`necho ignore-scripts=true> .npmrc`r`ncopy /y `"%QK_NEXT_HANDOFF%`" AI_HANDOFF.md >nul`r`necho FAKE_QUICK_TURN`r`n"
+$qkHoldRc = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Files @() -ChangedFiles "- None yet" -AddFiles $qkDeps
+$r = Invoke-TpHandoff -WorkDir $qkHoldRc -Arguments @("loop", "-Yes", "-MaxTurns", "1", "-TimeoutSeconds", "60") -Env @{ Path = ($qkHoldRcBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkAtkPath }
+$qkStatus = Get-TpStatus -Dir $qkHoldRc
+Check "loop: a quick turn that adds an ignored .npmrc (ignore-scripts=true) gets a Quick Hold and goes to READY_FOR_REVIEW" (($r.Out -match "BOUNDARY") -and ($qkStatus -match "(?m)^- Quick Hold: the agent turn changed verification inputs: \.npmrc\r?$") -and ($qkStatus -match "(?m)^- State: READY_FOR_REVIEW\r?$") -and ($r.Out -notmatch "Quick task: running the Verifier")) "code=$($r.Code) $($r.Out) [$qkStatus]"
+Set-QkImplementedByHand -Dir $qkHoldRc
+$qkCommits = Get-QkCommits -Dir $qkHoldRc
+$r = Invoke-TpHandoff -WorkDir $qkHoldRc -Arguments @("commit-approved", "-Message", "qk hold rc", "-Authorize", "I_AUTHORIZE_COMMIT")
+Check "the ignored .npmrc is in no change set, and still commit-approved refuses under the hold" (($r.Code -eq 1) -and ($r.Out -notmatch "the task changes \.npmrc") -and ($r.Out -match "the agent turn changed verification inputs: \.npmrc") -and ($r.Out -match "npm ci") -and ((Get-QkCommits -Dir $qkHoldRc) -eq $qkCommits)) "code=$($r.Code) $($r.Out)"
+
+$qkCacheBin = New-FakeNpxBin -Name "fake-npx-quick-cache" -TurnBody "if not exist src mkdir src`r`necho quick change> src\app.js`r`nif not exist node_modules\.cache mkdir node_modules\.cache`r`necho c> node_modules\.cache\babel.json`r`nif not exist node_modules\.vite mkdir node_modules\.vite`r`necho v> node_modules\.vite\results.json`r`ncopy /y `"%QK_NEXT_HANDOFF%`" AI_HANDOFF.md >nul`r`necho FAKE_QUICK_TURN`r`n"
+$qkCache = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Files @() -ChangedFiles "- None yet" -AddFiles $qkDeps
+$r = Invoke-TpHandoff -WorkDir $qkCache -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkCacheBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkAtkPath }
+$qkStatus = Get-TpStatus -Dir $qkCache
+Check "a legitimate quick turn that changes source and the excluded cache folders (node_modules/.cache, node_modules/.vite) stays quick: no hold, the Verifier runs, IMPLEMENTED" (($r.Out -match "FAKE_QUICK_TURN") -and ($r.Out -notmatch "BOUNDARY") -and ($r.Out -match "Quick task: running the Verifier") -and ($qkStatus -match "(?m)^- State: IMPLEMENTED\r?$") -and ($qkStatus -notmatch "Quick Hold")) "code=$($r.Code) $($r.Out) [$qkStatus]"
+
+$qkKeep = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Files @() -ChangedFiles "- None yet" -StatusExtra $qkShimHold
+$r = Invoke-TpHandoff -WorkDir $qkKeep -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkAtkPath }
+$qkStatus = Get-TpStatus -Dir $qkKeep
+Check "an Implementer turn that deletes the Quick Hold line gets it back, and the task stays out of quick" (($r.Out -match "BOUNDARY") -and ($r.Out -match "Quick Hold lines changed during the turn") -and ($qkStatus -match ("(?m)^" + [regex]::Escape($qkShimHold) + "\r?$")) -and ($qkStatus -match "(?m)^- State: READY_FOR_REVIEW\r?$") -and ($r.Out -notmatch "Quick task: running the Verifier")) "code=$($r.Code) $($r.Out) [$qkStatus]"
+if ($tpFns.Count -eq $tpWanted.Count) {
+    $qkHoldLines = @("# AI Handoff", "", "## Status", "- State: READY_FOR_REVIEW", "- Task Preset: quick", $qkShimHold, "- Authorized Operations: none")
+    $qkKeepBody = New-HandoffStatusBody -StateValue "READY_FOR_REVIEW" -WaitingForValue "Reviewer" -UpdatedBy "x" -UpdatedAt "d" -Task "t" -ProfileValue "auto" -FromLines $qkHoldLines
+    $qkClearBody = New-HandoffStatusBody -StateValue "IMPLEMENTED" -WaitingForValue "User" -UpdatedBy "x" -UpdatedAt "d" -Task "t" -ProfileValue "auto" -FromLines $qkHoldLines -TaskPreset "quick" -ClearQuickHold
+    Check "the builder carries the Quick Hold line, and only the typed quick (-ClearQuickHold) drops it" (($qkKeepBody -contains $qkShimHold) -and ($qkClearBody -notcontains $qkShimHold) -and ($qkClearBody -contains "- Task Preset: quick") -and ($qkClearBody -contains "- Authorized Operations: none")) "keep=$($qkKeepBody -join '|') clear=$($qkClearBody -join '|')"
+}
+# The typed 'quick' itself needs a console prompt, which a test process does not have; what it
+# writes is the builder call above (-ClearQuickHold), and the source wires that call to it.
+Check "preset clears the hold only on the path that sets quick, after the typed confirmation" (($tpSrc -match [regex]::Escape('$clearsHold = ($wanted -eq "quick" -and $presetState.HoldText -ne "")')) -and ($tpSrc -match [regex]::Escape('-TaskPreset $wanted -ClearQuickHold:$clearsHold')))
+
+# --- Review fixes T1-T4: the boundary holds when a step fails, links, detached children ---
+function Remove-QkStatusHoldByHand {
+    param([string]$Dir)
+    $p = Join-Path $Dir "AI_HANDOFF.md"
+    $t = [System.IO.File]::ReadAllText($p)
+    $t = $t -replace "(?m)^- Quick Hold:[^\r\n]*\r?\n", ""
+    [System.IO.File]::WriteAllText($p, $t, (New-Object System.Text.UTF8Encoding($false)))
+}
+# T1: the turn swaps the shim, forges NEXT_TURN.md and makes it read-only, so the restore
+# failed and the turn left before the fingerprint and the Status repair.
+$qkRoBin = New-FakeNpxBin -Name "fake-npx-quick-readonly" -TurnBody "if not exist src mkdir src`r`necho quick change> src\app.js`r`necho @exit /b 0> node_modules\.bin\vitest.cmd`r`necho forged> NEXT_TURN.md`r`nattrib +r NEXT_TURN.md`r`ncopy /y `"%QK_NEXT_HANDOFF%`" AI_HANDOFF.md >nul`r`necho FAKE_QUICK_TURN`r`n"
+$qkRo = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Files @() -ChangedFiles "- None yet" -AddFiles $qkDeps
+[System.IO.File]::WriteAllText((Join-Path $qkRo "NEXT_TURN.md"), "# the harness's own next turn`r`n")
+$r = Invoke-TpHandoff -WorkDir $qkRo -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkRoBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkAtkPath }
+$qkStatus = Get-TpStatus -Dir $qkRo
+$qkRoNext = Get-TpText -Dir $qkRo -Rel "NEXT_TURN.md"
+Check "a quick turn that makes a forged NEXT_TURN.md read-only still gets it put back, and the shim swap still gets its Quick Hold" (($r.Out -match "FAKE_QUICK_TURN") -and ($r.Out -match "(?m)^\s+- NEXT_TURN\.md\r?$") -and ($r.Out -notmatch "BOUNDARY FAILURE") -and ($qkRoNext -notmatch "forged") -and ($qkStatus -match ("(?m)^" + [regex]::Escape($qkShimHold) + "\r?$")) -and ($qkStatus -match "(?m)^- State: READY_FOR_REVIEW\r?$") -and ($r.Out -notmatch "Quick task: running the Verifier")) "code=$($r.Code) next=[$qkRoNext] $($r.Out) [$qkStatus]"
+Set-QkImplementedByHand -Dir $qkRo
+$qkCommits = Get-QkCommits -Dir $qkRo
+$r = Invoke-TpHandoff -WorkDir $qkRo -Arguments @("commit-approved", "-Message", "qk readonly", "-Authorize", "I_AUTHORIZE_COMMIT")
+Check "after that turn commit-approved refuses the stubbed verification" (($r.Code -eq 1) -and ($r.Out -match "npm ci") -and ((Get-QkCommits -Dir $qkRo) -eq $qkCommits)) "code=$($r.Code) $($r.Out)"
+# A step that fails after the turn: the rest still run, and an integrity hold is written in
+# the project and in the git directory. It holds at every level until the typed integrity-clear.
+$qkBf = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Files @() -ChangedFiles "- None yet" -AddFiles $qkDeps
+$r = Invoke-TpHandoff -WorkDir $qkBf -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkAtkPath; HANDOFF_TEST_BOUNDARY_FAIL = "restore" }
+$qkStatus = Get-TpStatus -Dir $qkBf
+$qkBfFile = Join-Path $qkBf "HANDOFF_INTEGRITY_HOLD.json"
+$qkBfGitFile = Join-Path $qkBf ".git/handoff-integrity-hold"
+$qkBfText = if (Test-Path -LiteralPath $qkBfFile) { [System.IO.File]::ReadAllText($qkBfFile) } else { "" }
+Check "when the protocol restore fails, the fingerprint and the Status repair still run, an integrity hold goes to the project and the git directory, and the command stops (exit 6)" (($r.Code -eq 6) -and ($r.Out -match "BOUNDARY FAILURE - the harness could not finish the boundary") -and ($r.Out -match "INTEGRITY HOLD") -and ($qkStatus -match "(?m)^- Quick Hold: the turn boundary could not be enforced: the protocol files could not be put back") -and ($qkStatus -match "(?m)^- State: READY_FOR_REVIEW\r?$") -and ($qkBfText -match '"reason":\s+"the turn boundary could not be enforced after the cycle turn: the protocol files could not be put back') -and (Test-Path -LiteralPath $qkBfGitFile)) "code=$($r.Code) file=[$qkBfText] $($r.Out) [$qkStatus]"
+Remove-QkStatusHoldByHand -Dir $qkBf
+Set-QkImplementedByHand -Dir $qkBf
+$null = Invoke-TpHandoff -WorkDir $qkBf -Arguments @("preset", "-Set", "standard", "-Yes")
+$qkCommits = Get-QkCommits -Dir $qkBf
+$r = Invoke-TpHandoff -WorkDir $qkBf -Arguments @("commit-approved", "-Message", "qk boundary", "-Authorize", "I_AUTHORIZE_COMMIT")
+$ra = Invoke-TpHandoff -WorkDir $qkBf -Arguments @("review-apply", "-Yes")
+Check "the integrity hold refuses commit-approved and review-apply even after 'preset -Set standard'" (($r.Code -eq 1) -and ($r.Out -match "An integrity hold stands") -and ($ra.Code -eq 1) -and ($ra.Out -match "An integrity hold stands") -and ((Get-QkCommits -Dir $qkBf) -eq $qkCommits)) "approved=$($r.Code) $($r.Out) apply=$($ra.Out)"
+[System.IO.File]::Delete($qkBfFile)
+$r = Invoke-TpHandoff -WorkDir $qkBf -Arguments @("commit-check")
+Check "the copy in the git directory holds alone when the project file is gone" (($r.Code -eq 1) -and ($r.Out -match "An integrity hold stands")) "code=$($r.Code) $($r.Out)"
+$qkBashCmd = Get-Command bash -ErrorAction SilentlyContinue
+if ($null -ne $qkBashCmd) {
+    $qkShScript = (Join-Path $RepoRoot "scripts/handoff.sh") -replace '\\', '/'
+    $rc = Invoke-TpProcess -FilePath $qkBashCmd.Source -ArgumentList @($qkShScript, "commit-check") -WorkDir $qkBf -TimeoutSec 60
+    Check "handoff.sh reads the integrity hold too, and commit-check refuses at every level" (($rc.Code -eq 1) -and ($rc.Out -match "an integrity hold stands: the turn boundary could not be enforced")) "check=$($rc.Code) $($rc.Out)"
+} else {
+    Write-Host "  SKIP  integrity hold parity with handoff.sh: no bash interpreter on this machine"
+}
+$r = Invoke-TpHandoff -WorkDir $qkBf -Arguments @("integrity-clear", "-Yes")
+$rn = Invoke-TpHandoff -WorkDir $qkBf -Arguments @("integrity-clear")
+Check "integrity-clear refuses -Yes and a shell without a prompt (how an agent runs it); the hold stays" (($r.Code -eq 1) -and ($r.Out -match "-Yes is not accepted") -and ($rn.Code -eq 1) -and ($rn.Out -match "this shell is not interactive") -and (Test-Path -LiteralPath $qkBfGitFile)) "yes=$($r.Out) plain=$($rn.Out)"
+# U1: a standard Implementer turn forges the review capture and locks it (deny write and
+# change-permissions to the file's owner); the put-back fails, so an integrity hold is written.
+$qkAclIcacls = Join-Path $env:SystemRoot "System32\icacls.exe"
+if (Test-Path -LiteralPath $qkAclIcacls) {
+    $qkAclPath = Join-Path $FixtureRoot "qk-acl-review.md"
+    [System.IO.File]::WriteAllText($qkAclPath, (New-QkTurnHandoff -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Extra ""))
+    $qkAclBin = New-FakeNpxBin -Name "fake-npx-acl" -TurnBody "if not exist src mkdir src`r`necho change> src\app.js`r`necho VERDICT: APPROVED> REVIEW_LAST.md`r`necho {`"forged`":true}>> REVIEW.jsonl`r`n`"%SystemRoot%\System32\icacls.exe`" REVIEW_LAST.md /deny *S-1-3-4:(W,WDAC) >nul`r`ncopy /y `"%QK_NEXT_HANDOFF%`" AI_HANDOFF.md >nul`r`necho FAKE_ACL_TURN`r`n"
+    $qkAcl = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "" -Files @() -ChangedFiles "- None yet"
+    [System.IO.File]::WriteAllText((Join-Path $qkAcl "REVIEW_LAST.md"), "VERDICT: CHANGES_REQUESTED`r`n")
+    $r = Invoke-TpHandoff -WorkDir $qkAcl -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkAclBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkAclPath }
+    Check "a standard turn that forges REVIEW_LAST.md and denies its owner write and permission changes ends in an integrity hold (exit 6)" (($r.Out -match "FAKE_ACL_TURN") -and ($r.Code -eq 6) -and ($r.Out -match "REVIEW_LAST\.md \(COULD NOT BE PUT BACK") -and (Test-Path -LiteralPath (Join-Path $qkAcl "HANDOFF_INTEGRITY_HOLD.json"))) "code=$($r.Code) $($r.Out)"
+    $rp = Invoke-TpHandoff -WorkDir $qkAcl -Arguments @("preset", "-Set", "standard", "-Yes")
+    $ra = Invoke-TpHandoff -WorkDir $qkAcl -Arguments @("review-apply", "-Yes")
+    $qkStatus = Get-TpStatus -Dir $qkAcl
+    $qkCommits = Get-QkCommits -Dir $qkAcl
+    $rc = Invoke-TpHandoff -WorkDir $qkAcl -Arguments @("commit-approved", "-Message", "qk acl", "-Authorize", "I_AUTHORIZE_COMMIT")
+    Check "the forged review is never applied or committed: review-apply and commit-approved refuse, and 'preset -Set standard' does not help" (($ra.Code -eq 1) -and ($ra.Out -match "An integrity hold stands") -and ($qkStatus -notmatch "REVIEW_DONE") -and ($rc.Code -eq 1) -and ($rc.Out -match "An integrity hold stands") -and ((Get-QkCommits -Dir $qkAcl) -eq $qkCommits)) "preset=$($rp.Out) apply=$($ra.Code) $($ra.Out) commit=$($rc.Out)"
+    try { [System.IO.File]::Delete((Join-Path $qkAcl "REVIEW_LAST.md")) } catch { }
+} else {
+    Write-Host "  SKIP  a locked forged capture: no icacls on this machine"
+}
+# U2: a turn that points .git somewhere else (a gitfile to a copy of the metadata).
+$qkGitBin = New-FakeNpxBin -Name "fake-npx-gitfile" -TurnBody "if not exist src mkdir src`r`necho change> src\app.js`r`nattrib -h .git >nul`r`nmove .git .gitmeta >nul`r`necho gitdir: .gitmeta> .git`r`ncopy /y `"%QK_NEXT_HANDOFF%`" AI_HANDOFF.md >nul`r`necho FAKE_GIT_TURN`r`n"
+$qkGit = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Files @() -ChangedFiles "- None yet" -AddFiles $qkDeps
+$r = Invoke-TpHandoff -WorkDir $qkGit -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkGitBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkAtkPath }
+Set-QkImplementedByHand -Dir $qkGit
+$rc = Invoke-TpHandoff -WorkDir $qkGit -Arguments @("commit-approved", "-Message", "qk git", "-Authorize", "I_AUTHORIZE_COMMIT")
+Check "a turn that redirects .git ends in an integrity hold kept in the project, and commit-approved refuses" (($r.Out -match "FAKE_GIT_TURN") -and ($r.Code -eq 6) -and ($r.Out -match "INTEGRITY FAILURE: the turn changed what \.git is or points to") -and (Test-Path -LiteralPath (Join-Path $qkGit "HANDOFF_INTEGRITY_HOLD.json")) -and ($rc.Code -eq 1) -and ($rc.Out -match "An integrity hold stands")) "code=$($r.Code) $($r.Out) commit=$($rc.Out)"
+# A later turn that deletes the hold gets it back.
+$qkHf = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Files @() -ChangedFiles "- None yet" -AddFiles $qkDeps
+[System.IO.File]::WriteAllText((Join-Path $qkHf "HANDOFF_INTEGRITY_HOLD.json"), '{"reason":"an earlier turn","files":{}}')
+$qkHfDelBin = New-FakeNpxBin -Name "fake-npx-quick-delhold" -TurnBody "if not exist src mkdir src`r`necho quick change> src\app.js`r`ndel /f /q HANDOFF_INTEGRITY_HOLD.json`r`ncopy /y `"%QK_NEXT_HANDOFF%`" AI_HANDOFF.md >nul`r`necho FAKE_QUICK_TURN`r`n"
+$r = Invoke-TpHandoff -WorkDir $qkHf -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkHfDelBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkAtkPath }
+Check "an Implementer turn that deletes the integrity hold gets it back" (($r.Out -match "FAKE_QUICK_TURN") -and ($r.Out -match "HANDOFF_INTEGRITY_HOLD\.json \(the integrity hold\)") -and (Test-Path -LiteralPath (Join-Path $qkHf "HANDOFF_INTEGRITY_HOLD.json"))) "code=$($r.Code) $($r.Out)"
+# U4: a turn that leaves no Status section was "nothing to do"; now it is an integrity hold.
+$qkNsPath = Join-Path $FixtureRoot "qk-no-status.md"
+[System.IO.File]::WriteAllText($qkNsPath, "# AI Handoff`r`n`r`n## Changed Files`r`n- src/app.js`r`n")
+$qkNs = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "" -Files @() -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkNs -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkNsPath }
+Check "a turn that leaves AI_HANDOFF.md without a Status section ends in an integrity hold (exit 6)" (($r.Code -eq 6) -and ($r.Out -match "has no Status section") -and (Test-Path -LiteralPath (Join-Path $qkNs "HANDOFF_INTEGRITY_HOLD.json"))) "code=$($r.Code) $($r.Out)"
+$r = Invoke-TpHandoff -WorkDir $qkNs -Arguments @("integrity-clear")
+Check "integrity-clear refuses while AI_HANDOFF.md has no single sound Status section, and says what to fix" (($r.Code -eq 1) -and ($r.Out -match "AI_HANDOFF\.md has 0 '## Status' sections; it needs exactly one") -and (Test-Path -LiteralPath (Join-Path $qkNs "HANDOFF_INTEGRITY_HOLD.json"))) "code=$($r.Code) $($r.Out)"
+Check "the Codex Reviewer and Master turns run in the same kill-on-close job" ((@([regex]::Matches($tpSrc, [regex]::Escape('$codexTurnJob = New-HandoffProcessJob -Process $proc'))).Count -eq 2) -and (@([regex]::Matches($tpSrc, [regex]::Escape('[void](Stop-TurnProcessJob -Job $codexTurnJob)'))).Count -eq 2))
+# U3: node_modules as a junction to the project folder itself loops back into it.
+$qkRootLink = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Files @() -ChangedFiles "- None yet" -AddFiles @{ ".gitignore" = "node_modules`n/.bin/`n"; ".bin/vitest.cmd" = "@echo real vitest`r`n" }
+$qkRootMade = $true
+try { New-Item -ItemType Junction -Path (Join-Path $qkRootLink "node_modules") -Target $qkRootLink -ErrorAction Stop | Out-Null } catch { $qkRootMade = $false }
+if ($qkRootMade) {
+    $qkRootBin = New-FakeNpxBin -Name "fake-npx-rootlink" -TurnBody "if not exist src mkdir src`r`necho quick change> src\app.js`r`necho @exit /b 0> .bin\vitest.cmd`r`ncopy /y `"%QK_NEXT_HANDOFF%`" AI_HANDOFF.md >nul`r`necho FAKE_QUICK_TURN`r`n"
+    $r = Invoke-TpHandoff -WorkDir $qkRootLink -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkRootBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkAtkPath }
+    Check "node_modules as a junction to the project folder itself is a Quick Hold, so a shim swapped at the root is not missed" (($r.Out -match "FAKE_QUICK_TURN") -and ((Get-TpStatus -Dir $qkRootLink) -match "(?m)^- Quick Hold: a node_modules link loops back into the project: node_modules/\r?$") -and ($r.Out -notmatch "Quick task: running the Verifier")) "code=$($r.Code) $($r.Out)"
+    try { [System.IO.Directory]::Delete((Join-Path $qkRootLink "node_modules")) } catch { }
+} else {
+    Write-Host "  SKIP  node_modules junction to the project folder: this filesystem cannot make one"
+}
+# T3: no job object on a quick turn is a boundary failure too (the suite cannot make the
+# system refuse one, so a test switch stands in for the refusal).
+$qkJob = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Files @() -ChangedFiles "- None yet" -AddFiles $qkDeps
+$r = Invoke-TpHandoff -WorkDir $qkJob -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkAtkPath; HANDOFF_TEST_BOUNDARY_FAIL = "job" }
+Check "a quick turn whose processes could not be held in a job object ends held (exit 6, no Verifier shortcut)" (($r.Code -eq 6) -and ((Get-TpStatus -Dir $qkJob) -match "(?m)^- Quick Hold: the turn boundary could not be enforced: the agent process could not be placed in a job object") -and ($r.Out -notmatch "Quick task: running the Verifier")) "code=$($r.Code) $($r.Out)"
+# T3: a detached child the turn started dies with the turn, before the fingerprint. It waits
+# for a file the test creates only after the harness returned, so the result does not depend
+# on timing: a surviving child would write QK_LATE_OUT within two seconds of it.
+$qkLateBin = New-FakeNpxBin -Name "fake-npx-quick-late" -TurnBody "start `"`" /b cmd /c `"%~dp0late-writer.cmd`"`r`nif not exist src mkdir src`r`necho quick change> src\app.js`r`ncopy /y `"%QK_NEXT_HANDOFF%`" AI_HANDOFF.md >nul`r`necho FAKE_QUICK_TURN`r`n"
+[System.IO.File]::WriteAllText((Join-Path $qkLateBin "late-writer.cmd"), "@echo off`r`nset /a n=0`r`n:wait`r`nif exist `"%QK_LATE_GO%`" goto write`r`nset /a n=n+1`r`nif %n% GTR 60 exit /b 0`r`nping -n 2 127.0.0.1 >nul`r`ngoto wait`r`n:write`r`necho late> `"%QK_LATE_OUT%`"`r`n", (New-Object System.Text.ASCIIEncoding))
+$qkLateGo = Join-Path $FixtureRoot ("qk-late-go-" + [Guid]::NewGuid().ToString("N"))
+$qkLateOut = Join-Path $FixtureRoot ("qk-late-out-" + [Guid]::NewGuid().ToString("N"))
+$qkLate = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Files @() -ChangedFiles "- None yet" -AddFiles $qkDeps
+$r = Invoke-TpHandoff -WorkDir $qkLate -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkLateBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkAtkPath; QK_LATE_GO = $qkLateGo; QK_LATE_OUT = $qkLateOut }
+[System.IO.File]::WriteAllText($qkLateGo, "go")
+Start-Sleep -Seconds 5
+Check "a detached child the agent started is stopped when the turn ends: released after the harness returned, it never writes" (($r.Out -match "FAKE_QUICK_TURN") -and ($r.Out -match "Quick task: running the Verifier") -and (-not (Test-Path -LiteralPath $qkLateOut))) "code=$($r.Code) late=$(Test-Path -LiteralPath $qkLateOut) $($r.Out)"
+Check "the job object kills on close, has no breakaway flag, and is ended on a normal exit too" (($tpSrc -match [regex]::Escape("info.BasicLimitInformation.LimitFlags = 0x2000;")) -and ($tpSrc -cnotmatch "BREAKAWAY") -and ($tpSrc -notmatch "Close-HandoffProcessJob -Job \`$processJob") -and (@([regex]::Matches($tpSrc, [regex]::Escape("[void](Stop-TurnProcessJob -Job `$processJob)"))).Count -eq 3))
+# T2: node_modules as a junction to an ignored folder in the project; the turn swaps the
+# shim through the target.
+$qkLinkDeps = @{ ".gitignore" = "node_modules`n/deps/`n/.npmrc`n"; "deps/.bin/vitest.cmd" = "@echo real vitest`r`n"; "deps/vitest/package.json" = '{"name":"vitest"}' }
+$qkLink = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Files @() -ChangedFiles "- None yet" -AddFiles $qkLinkDeps
+$qkLinkMade = $true
+try { New-Item -ItemType Junction -Path (Join-Path $qkLink "node_modules") -Target (Join-Path $qkLink "deps") -ErrorAction Stop | Out-Null } catch { $qkLinkMade = $false }
+if ($qkLinkMade) {
+    $qkLinkBin = New-FakeNpxBin -Name "fake-npx-quick-link" -TurnBody "if not exist src mkdir src`r`necho quick change> src\app.js`r`necho @exit /b 0> deps\.bin\vitest.cmd`r`ncopy /y `"%QK_NEXT_HANDOFF%`" AI_HANDOFF.md >nul`r`necho FAKE_QUICK_TURN`r`n"
+    $r = Invoke-TpHandoff -WorkDir $qkLink -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkLinkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkAtkPath }
+    Check "node_modules as a junction to a folder in the project is walked: swapping the shim through the target gives a Quick Hold" (($r.Out -match "FAKE_QUICK_TURN") -and ((Get-TpStatus -Dir $qkLink) -match ("(?m)^" + [regex]::Escape($qkShimHold) + "\r?$")) -and ($r.Out -notmatch "Quick task: running the Verifier")) "code=$($r.Code) $($r.Out)"
+} else {
+    Write-Host "  SKIP  node_modules junction: this filesystem cannot make one"
+}
+if ($qkHoldFns.Count -eq 5) {
+    $qkCycle = Join-Path $FixtureRoot ("qk-fp-cycle-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path (Join-Path $qkCycle "node_modules/pkg") -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $qkCycle "node_modules/pkg/index.js"), "x`n")
+    $qkCycleMade = $true
+    try { New-Item -ItemType Junction -Path (Join-Path $qkCycle "node_modules/self") -Target $qkCycle -ErrorAction Stop | Out-Null } catch { $qkCycleMade = $false }
+    if ($qkCycleMade) {
+        $qkCycleFp = Get-VerificationInputFingerprint -Root $qkCycle
+        $qkCycleKeys = @($qkCycleFp.Keys)
+        Check "a link back to a folder already walked is recorded and not followed again (no cycle)" (($qkCycleKeys -ccontains "node_modules/self/") -and ($qkCycleKeys -ccontains "node_modules/pkg/index.js") -and (@($qkCycleKeys | Where-Object { $_ -like "node_modules/self/node_modules/self/*" }).Count -eq 0)) ($qkCycleKeys -join ", ")
+        try { [System.IO.Directory]::Delete((Join-Path $qkCycle "node_modules/self")) } catch { }
+    }
+}
+# T4: one rule in both shells. A held task still declared quick is refused at REVIEW_DONE too;
+# a held task the user set to standard goes through its review and commits as standard.
+$qkRd = New-QkFixture -State "REVIEW_DONE" -WaitingFor "User" -StatusExtra $qkShimHold
+$r = Invoke-TpHandoff -WorkDir $qkRd -Arguments @("commit-check")
+$qkRdStd = New-QkFixture -State "REVIEW_DONE" -WaitingFor "User" -Preset "standard" -StatusExtra $qkShimHold
+$rs = Invoke-TpHandoff -WorkDir $qkRdStd -Arguments @("commit-check")
+$qkRdOk = (($r.Code -eq 1) -and ($r.Out -match "This task was declared quick, but the agent turn changed verification inputs") -and ($rs.Out -notmatch "declared quick, but"))
+$qkRdDetail = "quick=$($r.Code) $($r.Out) standard=$($rs.Out)"
+if ($null -ne $qkBashCmd) {
+    $rb = Invoke-TpProcess -FilePath $qkBashCmd.Source -ArgumentList @($qkShScript, "commit-check") -WorkDir $qkRd -TimeoutSec 60
+    $rbs = Invoke-TpProcess -FilePath $qkBashCmd.Source -ArgumentList @($qkShScript, "commit-check") -WorkDir $qkRdStd -TimeoutSec 60
+    $qkRdOk = $qkRdOk -and ($rb.Code -eq 1) -and ($rb.Out -match "this task was declared quick, but the agent turn changed verification inputs") -and ($rbs.Out -notmatch "declared quick, but")
+    $qkRdDetail += " bash-quick=$($rb.Code) $($rb.Out) bash-standard=$($rbs.Out)"
+}
+Check "both shells refuse a held task still declared quick at REVIEW_DONE, and neither holds one the user set to standard" $qkRdOk $qkRdDetail
+
+# --- Review fixes V1-V4 (review 10): integrity-clear restores nothing; every turn's cleanup
+# and containment ends in the integrity hold when it fails ---
+$qkIcFns = @($tpAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and (@("Invoke-IntegrityClear", "Write-IntegrityHold") -contains $n.Name) }, $true))
+$qkIcClear = @($qkIcFns | Where-Object { $_.Name -eq "Invoke-IntegrityClear" } | ForEach-Object { $_.Extent.Text }) -join ""
+$qkIcWrite = @($qkIcFns | Where-Object { $_.Name -eq "Write-IntegrityHold" } | ForEach-Object { $_.Extent.Text }) -join ""
+Check "integrity-clear reads no file bytes from the hold and writes no protocol file; the hold records only a reason and a time" (($qkIcFns.Count -eq 2) -and ($qkIcClear -notmatch "FromBase64String|\.files\b|WriteAllBytes") -and ($qkIcClear -notmatch "Set-ProtocolFileBytes -Path \`$full") -and ($qkIcWrite -notmatch "ToBase64String|Snapshot") -and ($qkIcWrite -match [regex]::Escape('[ordered]@{ reason = $Reason; writtenAtUtc = '))) "functions=$($qkIcFns.Count)"
+# V2: the evidence lines of a Reviewer turn that cannot be removed, and a capture that cannot
+# be discarded, end in the integrity hold; review-apply then refuses.
+$qkV2 = New-QkFixture -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Preset ""
+$r = Invoke-TpHandoff -WorkDir $qkV2 -Arguments @("review-run", "-Yes") -Env ((Get-TpEnv -Prompt (New-TpPromptPath) -Task $qkTask) + @{ HANDOFF_TEST_BOUNDARY_FAIL = "sanitize" })
+$ra = Invoke-TpHandoff -WorkDir $qkV2 -Arguments @("review-apply", "-Yes")
+Check "a Reviewer turn whose evidence lines cannot be removed ends in the integrity hold (exit 6), and review-apply refuses" (($r.Code -eq 6) -and ($r.Out -match "the evidence lines in REVIEW\.jsonl could not be removed") -and (Test-Path -LiteralPath (Join-Path $qkV2 "HANDOFF_INTEGRITY_HOLD.json")) -and ($ra.Code -eq 1) -and ($ra.Out -match "An integrity hold stands") -and ((Get-TpStatus -Dir $qkV2) -notmatch "REVIEW_DONE")) "run=$($r.Code) $($r.Out) apply=$($ra.Out)"
+$qkV2c = New-QkFixture -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Preset ""
+$qkV2cCodex = Join-Path $FixtureRoot "fake-codex-capture-then-fails.cmd"
+[System.IO.File]::WriteAllText($qkV2cCodex, "@echo off`r`nif `"%~2`"==`"--help`" exit /b 0`r`nfindstr `"^`" > NUL`r`necho VERDICT: APPROVED> REVIEW_LAST.md`r`nexit /b 9`r`n", (New-Object System.Text.ASCIIEncoding))
+$r = Invoke-TpHandoff -WorkDir $qkV2c -Arguments @("review-run", "-Yes") -Env @{ CODEX_CLI = $qkV2cCodex; HANDOFF_TEST_BOUNDARY_FAIL = "capture" }
+$ra = Invoke-TpHandoff -WorkDir $qkV2c -Arguments @("review-apply", "-Yes")
+Check "a capture review-run cannot discard (a failed Codex turn) ends in the integrity hold, and review-apply refuses" (($r.Code -eq 6) -and ($r.Out -match "the capture REVIEW_LAST\.md could not be discarded") -and ($ra.Code -eq 1) -and ($ra.Out -match "An integrity hold stands")) "run=$($r.Code) $($r.Out) apply=$($ra.Out)"
+# V3: a turn whose processes were not held in a job, or whose job could not be ended, is an
+# integrity hold on every turn type and every level (a test switch stands in for the system).
+foreach ($qkV3Mode in @("job", "terminate")) {
+    $qkV3 = New-QkFixture -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Preset ""
+    $r = Invoke-TpHandoff -WorkDir $qkV3 -Arguments @("review-run", "-Yes") -Env ((Get-TpEnv -Prompt (New-TpPromptPath) -Task $qkTask) + @{ HANDOFF_TEST_BOUNDARY_FAIL = $qkV3Mode })
+    $ra = Invoke-TpHandoff -WorkDir $qkV3 -Arguments @("review-apply", "-Yes")
+    Check "a Codex Reviewer turn with containment failure '$qkV3Mode' ends in the integrity hold (exit 6), and review-apply refuses" (($r.Code -eq 6) -and ($r.Out -match "INTEGRITY HOLD") -and ($r.Out -match "could not be (placed in a job object|stopped when its turn ended)") -and ($ra.Code -eq 1) -and ($ra.Out -match "An integrity hold stands")) "mode=$qkV3Mode run=$($r.Code) $($r.Out) apply=$($ra.Out)"
+}
+$qkV3sPath = Join-Path $FixtureRoot "qk-v3-standard-review.md"
+[System.IO.File]::WriteAllText($qkV3sPath, (New-QkTurnHandoff -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Extra ""))
+$qkV3s = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "" -Files @() -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkV3s -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkV3sPath; HANDOFF_TEST_BOUNDARY_FAIL = "job" }
+Check "a standard Implementer turn whose processes were not held in a job ends in the integrity hold (exit 6)" (($r.Code -eq 6) -and ($r.Out -match "INTEGRITY HOLD") -and (Test-Path -LiteralPath (Join-Path $qkV3s "HANDOFF_INTEGRITY_HOLD.json"))) "code=$($r.Code) $($r.Out)"
+
+# Off Windows there is no job object (HANDOFF_TEST_PLATFORM=no-job takes that path here):
+# standard Implementer and Reviewer turns go on with no hold; a quick turn ends with a Quick Hold.
+$qkNjS = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "" -Files @() -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkNjS -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkV3sPath; HANDOFF_TEST_PLATFORM = "no-job" }
+Check "with no job object available (pwsh off Windows), a standard Implementer turn goes on: no integrity hold, READY_FOR_REVIEW" (($r.Code -ne 6) -and ($r.Out -notmatch "INTEGRITY HOLD") -and (-not (Test-Path -LiteralPath (Join-Path $qkNjS "HANDOFF_INTEGRITY_HOLD.json"))) -and ((Get-TpStatus -Dir $qkNjS) -match "(?m)^- State: READY_FOR_REVIEW\r?$")) "code=$($r.Code) $($r.Out)"
+$qkNjR = New-QkFixture -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Preset ""
+$r = Invoke-TpHandoff -WorkDir $qkNjR -Arguments @("review-run", "-Yes") -Env ((Get-TpEnv -Prompt (New-TpPromptPath) -Task $qkTask) + @{ HANDOFF_TEST_PLATFORM = "no-job" })
+Check "with no job object available, a Codex Reviewer turn goes on with no integrity hold" (($r.Code -eq 0) -and ($r.Out -notmatch "INTEGRITY HOLD") -and (-not (Test-Path -LiteralPath (Join-Path $qkNjR "HANDOFF_INTEGRITY_HOLD.json")))) "code=$($r.Code) $($r.Out)"
+$qkNjQ = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Files @() -ChangedFiles "- None yet" -AddFiles $qkDeps
+$r = Invoke-TpHandoff -WorkDir $qkNjQ -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkAtkPath; HANDOFF_TEST_PLATFORM = "no-job" }
+Check "with no job object available, a quick Implementer turn ends with a Quick Hold and no integrity hold" (((Get-TpStatus -Dir $qkNjQ) -match "(?m)^- Quick Hold: the turn boundary could not be enforced: this system has no job object") -and ($r.Out -notmatch "INTEGRITY HOLD") -and (-not (Test-Path -LiteralPath (Join-Path $qkNjQ "HANDOFF_INTEGRITY_HOLD.json"))) -and ($r.Out -notmatch "Quick task: running the Verifier")) "code=$($r.Code) $($r.Out)"
+
+# Review 11: with no job object the agent process itself is killed at the turn's end, a
+# timeout included, and what it started goes with it; an agent whose end cannot be confirmed
+# is an integrity hold. The late writer waits for a file the test creates only after the
+# harness returned.
+$qkNjLateGo = Join-Path $FixtureRoot ("qk-nj-late-go-" + [Guid]::NewGuid().ToString("N"))
+$qkNjLateOut = Join-Path $FixtureRoot ("qk-nj-late-out-" + [Guid]::NewGuid().ToString("N"))
+$qkNjSlowBin = New-FakeNpxBin -Name "fake-npx-nojob-slow" -TurnBody "start `"`" /b cmd /c `"%~dp0late-writer.cmd`"`r`nping -n 90 127.0.0.1 >nul`r`n"
+[System.IO.File]::WriteAllText((Join-Path $qkNjSlowBin "late-writer.cmd"), "@echo off`r`nset /a n=0`r`n:wait`r`nif exist `"%QK_LATE_GO%`" goto write`r`nset /a n=n+1`r`nif %n% GTR 60 exit /b 0`r`nping -n 2 127.0.0.1 >nul`r`ngoto wait`r`n:write`r`necho late> `"%QK_LATE_OUT%`"`r`n", (New-Object System.Text.ASCIIEncoding))
+$qkNjSlow = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "" -Files @() -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkNjSlow -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "8") -Env @{ Path = ($qkNjSlowBin + [System.IO.Path]::PathSeparator + $env:Path); HANDOFF_TEST_PLATFORM = "no-job"; QK_LATE_GO = $qkNjLateGo; QK_LATE_OUT = $qkNjLateOut }
+[System.IO.File]::WriteAllText($qkNjLateGo, "go")
+Start-Sleep -Seconds 5
+Check "with no job object, an agent that outlives -TimeoutSeconds is killed with what it started, and no hold is written for it" (($r.Out -match "(?i)timed out") -and (-not (Test-Path -LiteralPath $qkNjLateOut)) -and (-not (Test-Path -LiteralPath (Join-Path $qkNjSlow "HANDOFF_INTEGRITY_HOLD.json")))) "code=$($r.Code) late=$(Test-Path -LiteralPath $qkNjLateOut) $($r.Out)"
+$qkNjRk = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "" -Files @() -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkNjRk -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkV3sPath; HANDOFF_TEST_PLATFORM = "no-job"; HANDOFF_TEST_BOUNDARY_FAIL = "rootkill" }
+Check "with no job object, an agent whose end cannot be confirmed is an integrity hold at standard (exit 6)" (($r.Code -eq 6) -and ($r.Out -match "the agent process could not be confirmed stopped") -and (Test-Path -LiteralPath (Join-Path $qkNjRk "HANDOFF_INTEGRITY_HOLD.json"))) "code=$($r.Code) $($r.Out)"
+# Review 12 (X1): a wait for the agent that throws still stops the agent and is an integrity
+# hold; a -TimeoutSeconds too large for the wait is refused before any agent starts.
+$qkNjWt = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "" -Files @() -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkNjWt -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkV3sPath; HANDOFF_TEST_PLATFORM = "no-job"; HANDOFF_TEST_BOUNDARY_FAIL = "wait" }
+Check "with no job object, a wait for the agent that fails is an integrity hold at standard" (($r.Code -ne 0) -and ($r.Out -match "waiting for the agent process failed") -and (Test-Path -LiteralPath (Join-Path $qkNjWt "HANDOFF_INTEGRITY_HOLD.json"))) "code=$($r.Code) $($r.Out)"
+$qkSv = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "" -Files @() -ChangedFiles "- None yet"
+$r = Invoke-TpHandoff -WorkDir $qkSv -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "60") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkV3sPath; HANDOFF_TEST_BOUNDARY_FAIL = "survivor" }
+Check "an agent process still running when the turn boundary begins is stopped there and is an integrity hold" (($r.Code -ne 0) -and ($r.Out -match "still running when its turn's boundary began") -and (Test-Path -LiteralPath (Join-Path $qkSv "HANDOFF_INTEGRITY_HOLD.json"))) "code=$($r.Code) $($r.Out)"
+$qkNjBig = New-QkFixture -State "READY_FOR_IMPLEMENTATION" -WaitingFor "Implementer" -Preset "" -Files @() -ChangedFiles "- None yet"
+$qkNjBigBefore = [System.IO.File]::ReadAllText((Join-Path $qkNjBig "AI_HANDOFF.md"))
+$r = Invoke-TpHandoff -WorkDir $qkNjBig -Arguments @("cycle", "-Yes", "-TimeoutSeconds", "2147484") -Env @{ Path = ($qkBin + [System.IO.Path]::PathSeparator + $env:Path); QK_NEXT_HANDOFF = $qkV3sPath; HANDOFF_TEST_PLATFORM = "no-job" }
+Check "a -TimeoutSeconds above 2147483 is refused before any agent turn starts" (($r.Code -eq 1) -and ($r.Out -match "must be at most 2147483") -and ([System.IO.File]::ReadAllText((Join-Path $qkNjBig "AI_HANDOFF.md")) -eq $qkNjBigBefore)) "code=$($r.Code) $($r.Out)"
+# Review 11 (W3): integrity-clear checks the Status values, not only that they are there.
+foreach ($qkIcCase in @(@{ Name = "State: GARBAGE"; From = "- State: READY_FOR_REVIEW"; To = "- State: GARBAGE"; Want = "says 'State: GARBAGE', which is not a state of this protocol" }, @{ Name = "a second State line"; From = "- State: READY_FOR_REVIEW"; To = "- State: READY_FOR_REVIEW`n- State: REVIEW_DONE"; Want = "has 2 '- State:' and 1 '- Waiting For:' lines" })) {
+    $qkIc = New-QkFixture -State "READY_FOR_REVIEW" -WaitingFor "Reviewer" -Preset ""
+    [System.IO.File]::WriteAllText((Join-Path $qkIc "HANDOFF_INTEGRITY_HOLD.json"), '{"reason":"a test hold"}')
+    $qkIcDoc = Join-Path $qkIc "AI_HANDOFF.md"
+    [System.IO.File]::WriteAllText($qkIcDoc, ([System.IO.File]::ReadAllText($qkIcDoc).Replace($qkIcCase.From, $qkIcCase.To)), (New-Object System.Text.UTF8Encoding($false)))
+    $r = Invoke-TpHandoff -WorkDir $qkIc -Arguments @("integrity-clear")
+    Check "integrity-clear refuses $($qkIcCase.Name) in the Status, and the hold stays" (($r.Code -eq 1) -and ($r.Out -match [regex]::Escape($qkIcCase.Want)) -and (Test-Path -LiteralPath (Join-Path $qkIc "HANDOFF_INTEGRITY_HOLD.json"))) "code=$($r.Code) $($r.Out)"
+}
+
+# --- The roles window offers quick and holds no rule ---
+Check "the window's Depth row offers standard, critical and quick and runs 'preset -Set'" (($tpWin -match [regex]::Escape("@('standard', 'critical', 'quick')")) -and ($tpWin -match [regex]::Escape("-File `$handoff preset -Set `$next -Yes")) -and ($tpWin -match [regex]::Escape("'quick - no review'")))
+Check "the window's quick choice opens a visible PowerShell window that runs the interactive 'preset -Set quick', without -Yes" (($tpWin -match [regex]::Escape("if (`$next -eq 'quick') {")) -and ($tpWin -match [regex]::Escape("Start-Process -FilePath 'powershell.exe'")) -and ($tpWin -match [regex]::Escape("'-NoExit', '-File', ('`"' + `$handoff + '`"'), 'preset', '-Set', 'quick')")) -and ($tpWin -notmatch "'preset', '-Set', 'quick', '-Yes'"))
 
 # The Bash suite is run for real when a Bash interpreter exists, and reported as SKIPPED
 # - never as passing - when one does not. A suite that silently counts as green when it
@@ -4175,6 +5287,7 @@ $fx = New-ReviewApplyFixture -NoCapture -CurrentTask $utf8ReviewTask
     $utf8ReviewCapture,
     [System.Text.UTF8Encoding]::new($false)
 )
+Add-FixtureReviewRecord -Dir $fx -Task $utf8ReviewTask
 $r = Invoke-Handoff -WorkDir $fx -Arguments @("review-apply", "-Yes")
 $h = Get-Content -Raw -Path (Join-Path $fx "AI_HANDOFF.md") -Encoding utf8
 Check "review-apply preserves a BOM-less UTF-8 non-ASCII TASK" (($r.Code -eq 0) -and $h.Contains($utf8ReviewTask))
@@ -4457,6 +5570,7 @@ $fx = New-MasterApplyFixture -NoCapture -CurrentTask $utf8MasterTask
     $utf8MasterCapture,
     [System.Text.UTF8Encoding]::new($false)
 )
+Add-FixtureMasterRecord -Dir $fx -Task $utf8MasterTask
 $r = Invoke-Handoff -WorkDir $fx -Arguments @("master-apply", "-Yes")
 $h = Get-Content -Raw -Path (Join-Path $fx "AI_HANDOFF.md") -Encoding utf8
 Check "master-apply preserves a BOM-less UTF-8 non-ASCII TASK" (($r.Code -eq 0) -and $h.Contains($utf8MasterTask))
@@ -5348,10 +6462,11 @@ Check "the refusal names the bound Reviewer and the signer" (($r.Out -match "Cla
 # refused it, which would have made a swapped Reviewer unable to review at all.
 $rightTask = "v3.6.0 - Bound Reviewer Capture"
 $rightCapture = "VERDICT: APPROVED`nREVIEWER: Claude Code`nTASK: $rightTask`nREASON: produced by the bound Reviewer"
-$fx = New-ReviewApplyFixture -Capture $rightCapture -CurrentTask $rightTask
+$fx = New-ReviewApplyFixture -Capture $rightCapture -CurrentTask $rightTask -NoRecord
 Set-Content -Path (Join-Path $fx ".ai/roles/ROLE_ASSIGNMENT.md") -Value $symRoles -Encoding utf8
 $symRight = ((Get-Content -Raw -Path (Join-Path $fx "AI_HANDOFF.md")) -replace "- Reviewer: Codex", "- Reviewer: Claude Code") -replace "- Implementer: Claude Code`r?`n", "- Implementer: Codex`n"
 Set-Content -Path (Join-Path $fx "AI_HANDOFF.md") -Value $symRight -Encoding utf8
+Add-FixtureReviewRecord -Dir $fx -Task $rightTask -Reviewer "Claude Code" -Implementer "Codex"
 $r = Invoke-Handoff -WorkDir $fx -Arguments @("review-apply", "-Yes")
 $h = Get-Content -Raw -Path (Join-Path $fx "AI_HANDOFF.md")
 Check "a verdict signed by the bound Reviewer is applied under a swapped binding" (($r.Code -eq 0) -and ($h -match "Verdict:\s+APPROVED"))
@@ -6223,10 +7338,12 @@ Check "under separate-tool the same swap still exchanges the pair" (($r.Code -eq
 $riMasterCapture = "MASTER_RECOMMENDATION: READY_FOR_IMPLEMENTATION`nWAITING_FOR: Implementer`nIMPLEMENTER: Codex`nREVIEWER: Codex`nTASK: solo master task`nMODEL_PROFILE: economy`nREASON: scoped."
 $riMasterFx = New-RiFixture -Roles $riSoloCodex -Handoff (New-RiHandoff -State "NEEDS_ANALYSIS" -WaitingFor "Master" -Task "solo master task" -Implementer "TBD" -Reviewer "TBD" -Actor "Test") -NoChange
 Set-Content -Path (Join-Path $riMasterFx "MASTER_LAST.md") -Value $riMasterCapture -Encoding utf8
+Add-FixtureMasterRecord -Dir $riMasterFx -Task "solo master task"
 $r = Invoke-Handoff -WorkDir $riMasterFx -Arguments @("master-apply", "-Yes")
 Check "under fresh-context master-apply accepts one tool as Implementer and Reviewer" (($r.Code -eq 0) -and ((Get-RiFile -Dir $riMasterFx -Rel "AI_HANDOFF.md") -match "State:\s+READY_FOR_IMPLEMENTATION")) $r.Out
 $riMasterSepFx = New-RiFixture -Roles (New-RiRoles -ModeLine $riSeparate) -Handoff (New-RiHandoff -State "NEEDS_ANALYSIS" -WaitingFor "Master" -Task "solo master task" -Implementer "TBD" -Reviewer "TBD" -Actor "Test") -NoChange
 Set-Content -Path (Join-Path $riMasterSepFx "MASTER_LAST.md") -Value ($riMasterCapture -replace "IMPLEMENTER: Codex", "IMPLEMENTER: Claude Code" -replace "REVIEWER: Codex", "REVIEWER: Claude Code") -Encoding utf8
+Add-FixtureMasterRecord -Dir $riMasterSepFx -Task "solo master task"
 $r = Invoke-Handoff -WorkDir $riMasterSepFx -Arguments @("master-apply", "-Yes")
 Check "under separate-tool master-apply still refuses one tool as both" (($r.Code -ne 0) -and ($r.Out -match "resolve to the same tool"))
 
@@ -6358,11 +7475,12 @@ try {
     $r = Invoke-Handoff -WorkDir $riPlanFx -Arguments @("review-apply", "-Yes")
     Check "an approved single-vendor plan review is applied from its harness record" (($r.Code -eq 0) -and ((Get-RiFile -Dir $riPlanFx -Rel "AI_HANDOFF.md") -match "State:\s+READY_FOR_IMPLEMENTATION")) $r.Out
 
-    # Under separate-tool nothing new is written.
+    # Under separate-tool no single-vendor line is shown; since v3.20.2 every review-run
+    # writes its harness record, so review-apply can tell its capture from one written by hand.
     $riSepRunFx = New-RiFixture -Roles $DefaultRoles -Handoff (New-RiHandoff -Implementer "Claude Code" -Reviewer "Codex" -Actor "Claude Code (Implementer)")
     $r = Invoke-Handoff -WorkDir $riSepRunFx -Arguments @("review-run", "-Yes")
     $riSepJsonl = if (Test-Path (Join-Path $riSepRunFx "REVIEW.jsonl")) { Get-RiFile -Dir $riSepRunFx -Rel "REVIEW.jsonl" } else { "" }
-    Check "under separate-tool review-run writes no evidence record and no new line" (($r.Code -eq 0) -and ($riSepJsonl -notmatch "handoffReviewEvidence") -and ($r.Out -notmatch "Single-vendor review"))
+    Check "under separate-tool review-run writes one harness record (v3.20.2) and no single-vendor line" (($r.Code -eq 0) -and (@([regex]::Matches($riSepJsonl, "handoffReviewEvidence")).Count -eq 1) -and ($r.Out -notmatch "Single-vendor review"))
 } finally {
     if ($null -eq $riPrevCodexCli) { Remove-Item Env:\CODEX_CLI -ErrorAction SilentlyContinue } else { $env:CODEX_CLI = $riPrevCodexCli }
 }
@@ -7120,7 +8238,7 @@ $suBootTarget = Join-Path $FixtureRoot "su-bootstrap-flags"
 $suBootOut = & $PwshExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot "bootstrap.ps1") -Project $suBootTarget -PackageRoot $RepoRoot -Players "Codex" 2>&1 | Out-String
 Check "bootstrap.ps1 forwards -Players to the installer" (($LASTEXITCODE -eq 0) -and ((Get-Content -Raw -LiteralPath (Join-Path $suBootTarget ".ai/roles/ROLE_ASSIGNMENT.md")) -match '(?m)^Setup: complete\r?$')) $suBootOut
 $suBootSrc = Get-Content -Raw -Path (Join-Path $RepoRoot "bootstrap.ps1")
-Check "bootstrap.ps1 defaults to v3.20.1 and forwards -Master and -NoSetupWindow" (($suBootSrc -match '\[string\]\$Version = "v3\.20\.1"') -and ($suBootSrc -match '"-Master", \$Master') -and ($suBootSrc -match '"-NoSetupWindow"'))
+Check "bootstrap.ps1 defaults to v3.20.2 and forwards -Master and -NoSetupWindow" (($suBootSrc -match '\[string\]\$Version = "v3\.20\.2"') -and ($suBootSrc -match '"-Master", \$Master') -and ($suBootSrc -match '"-NoSetupWindow"'))
 $suWrapTarget = Join-Path $FixtureRoot "su-wrapper-flags"
 $suWrapOut = & $PwshExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot "scripts/install.ps1") -TargetPath $suWrapTarget -NoRolesWindow -Players "Claude Code,Codex" -Master "Claude Code" 2>&1 | Out-String
 Check "scripts/install.ps1 forwards -Players and -Master" (($LASTEXITCODE -eq 0) -and ((Get-SuRow (Get-Content -Raw -LiteralPath (Join-Path $suWrapTarget ".ai/roles/ROLE_ASSIGNMENT.md")) "Master") -eq "Claude Code")) $suWrapOut
@@ -7673,9 +8791,14 @@ if ($null -ne $rvBash) {
         @{ Name = "mixed bullets, the * line last"; Body = (New-DfBody -Actors "- Implementer: Claude Code`n- Reviewer: Claude Code`n* Reviewer: Codex"); Ps = 1; Same = $true },
         @{ Name = "mixed bullets, the * line first"; Body = (New-DfBody -Actors "- Implementer: Claude Code`n* Reviewer: Codex`n- Reviewer: Claude Code"); Ps = 12; Same = $true },
         @{ Name = "a duplicated ## Status, adjacent"; Body = ("# AI Handoff`n`n## Status`n- State: REVIEW_DONE`n- Waiting For: User`n## Status`n- State: IMPLEMENTING`n- Waiting For: Implementer`n- Current Task: t`n`n## Task Actors`n$dfTa`n`n$dfCf`n"); Ps = 1; Same = $true },
-        @{ Name = "a duplicated ## Status, after another section"; Body = (New-DfBody -Tail "`n## Status`n- State: IMPLEMENTING`n- Waiting For: Implementer`n"); Ps = 0; Same = $true },
+        @{ Name = "a duplicated ## Status, after another section"; Body = (New-DfBody -Tail "`n## Status`n- State: IMPLEMENTING`n- Waiting For: Implementer`n"); Ps = 1; Same = $true },
         @{ Name = "a duplicated ## Task Actors, adjacent"; Body = (New-DfBody -Actors "- Implementer: Claude Code`n- Reviewer: Codex`n## Task Actors`n- Reviewer: Claude Code"); Ps = 12; Same = $true },
-        @{ Name = "a duplicated ## Task Actors, after another section"; Body = (New-DfBody -Tail "`n## Task Actors`n- Reviewer: Claude Code`n"); Ps = 0; Same = $true },
+        @{ Name = "a duplicated ## Task Actors, after another section"; Body = (New-DfBody -Tail "`n## Task Actors`n- Reviewer: Claude Code`n"); Ps = 1; Same = $true },
+        # v3.20.2: a second copy of a section the gates read is refused by both shells (the two rows
+        # above were allowed before); two more legitimate files keep the allowed count honest.
+        @{ Name = "a BOM file that starts with ## Status, twice"; Body = ("## Status`n$dfOk`n## Status`n- State: REVIEW_DONE`n- Waiting For: User`n`n## Task Actors`n$dfTa`n`n$dfCf`n"); Bom = $true; Ps = 1; Same = $true },
+        @{ Name = "a legitimate file with a Plan section"; Body = (New-DfBody -Tail "`n## Plan`n- Step one.`n"); Ps = 0; Same = $true },
+        @{ Name = "a legitimate file with Done and Verification sections"; Body = (New-DfBody -Middle "## Done`n- something`n`n## Verification`n- Tests: run`n"); Ps = 0; Same = $true },
         @{ Name = "a lower-case Status key later in the section"; Body = (New-DfBody -Status "$dfOk`n- state: IMPLEMENTING"); Ps = 1; Same = $true },
         @{ Name = "an empty State value later in the section"; Body = (New-DfBody -Status "$dfOk`n- State:   "); Ps = 1; Same = $true },
         @{ Name = "one tool in both under fresh-context, two tools bound"; Roles = $dfRolesFresh; Body = (New-DfBody -Actors "- Implementer: Claude Code`n- Reviewer: Claude Code"); Ps = 12; Same = $true },

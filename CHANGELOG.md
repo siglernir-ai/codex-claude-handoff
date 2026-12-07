@@ -1,3 +1,306 @@
+## 3.20.2 - You Are the Reviewer
+
+- **Upgrade note.** No line, `standard` and `critical` keep v3.20.1's rules, with these
+  changes for every level: `status` no longer says a task at
+  `IMPLEMENTED` may be committed unless it is a quick task, because `commit-check` always
+  refused it; and a release of a commit already made now counts that commit's rename and
+  copy sources, so a move out of a sensitive folder committed by hand is `critical`. And a
+  review or Master capture without valid harness evidence is refused by `review-apply` and
+  `master-apply` (see the upgrade note on captures below). The Verifier runs npm with an
+  explicit script shell, npm's own default (`cmd.exe` on Windows), and without any
+  `npm_config_*` setting from the environment, and with `--ignore-scripts=false`; a project
+  that relied on another script shell through that setting gets npm's default in `verify`
+  and `review-run`, and one whose `.npmrc` sets `ignore-scripts=true` gets its pre- and
+  post-scripts run by those checks.
+- **A third level, `quick`.** `- Task Preset: quick` means the Implementer, then the
+  Verifier, then the user approves the commit. No independent Reviewer runs. `work`,
+  `status`, `preset`, the commit plan and `NEXT_TURN.md` say it out loud:
+  `quick - no independent review. You are the reviewer.` The state `IMPLEMENTED` is now a
+  real path, for quick tasks only.
+- **The conditions.** The effective level is quick: declared, and no sensitive area. At most
+  5 changed files, counted on the path set v3.20.1 uses for the sensitive check (Changed Files
+  and `git status`, rename sources too, letter case kept); with more, the task is shown and
+  gated as standard, `Task Preset: standard (quick declared, 7 files > 5)`. State
+  `IMPLEMENTED` (or `REVIEW_DONE`) and Waiting For `User`; for standard and critical,
+  `IMPLEMENTED` is refused as before. `commit-check` and `release-check` preview the commit
+  from the stored Verifier record: `STALE`, `FAIL`, `NO CHECKS`, `NOT RUN`, `NO RECORD` and
+  `UNREADABLE` all refuse, and the reason names `handoff.ps1 verify`. `commit-approved` and
+  `release` run the project's checks again at that moment, on what they are about to commit
+  or release, and go on only on that PASS and the user's token.
+- **Who sets it.** The user, at a prompt: `handoff.ps1 preset -Set quick` asks them to type
+  `quick`, and refuses `-Yes` and a shell whose input is redirected or that has no console
+  prompt (how an agent runs a command). Raising to standard or critical keeps `-Yes`. The
+  roles window's Depth row offers `standard`, `critical` and `quick`; quick opens a
+  PowerShell window with that prompt, and the window holds no rule. The Master may propose
+  quick as `TASK_PRESET: quick`; `master-apply` never writes it, keeps the level and prints
+  the command. A sensitive area still forces critical: `preset -Set quick` refuses while a
+  sensitive path or `Authorized Operations: database` is there, and a sensitive path that
+  appears later makes the task critical whatever the line says.
+- **The flow.** After an Implementer turn on a task that was quick before the turn,
+  `cycle`, `run-next` and `loop` run the Verifier at once and end the task at
+  `IMPLEMENTED / Waiting For: User` (`loop` stops there). `review-check`, `review-run` and
+  `review-apply` refuse a quick task before any Reviewer runs; for a review,
+  `preset -Set standard` moves a quick task at `IMPLEMENTED` to `READY_FOR_REVIEW`. Once
+  committed, the task is finished: `task-next` and `start` accept it, and the next task
+  starts at standard.
+- **Upgrade note: `review-apply` and `master-apply` now apply only a capture the harness wrote
+  in its run.** Every `review-run` (not only a critical or a single-vendor one) appends a
+  harness record to `REVIEW.jsonl`, and every `master-run` one to `MASTER.jsonl`, naming the
+  task and the SHA-256 of the capture. A capture without valid harness evidence is refused:
+  one written by hand, a standard separate-tool review or a Master capture from an earlier
+  version (they had no record), a capture whose record does not match it. A v3.20.1 critical
+  or single-vendor record of the accepted form still counts. Run `review-run` or `master-run`
+  again for anything refused.
+- **What review changed.** Thirteen read-only reviews in a fresh context asked for these, and
+  each has a test that reproduces the attack (the exceptions are named):
+  - Fixed, before this version too: an agent turn the harness ran could write any protocol
+    file, and a later command trusted it. An Implementer could forge `REVIEW_LAST.md` (or the
+    security capture, or `VERIFY_LAST.json`) and `review-apply` applied it; a Master or
+    Reviewer turn whose read-only check failed was refused, but what it wrote to
+    `AI_HANDOFF.md` stayed, so `REVIEW_DONE` or `quick` written by a Reviewer or a Master
+    reached the commit; a Codex Reviewer or Master turn had no such check at all. Now the
+    bytes of every file a later command trusts (`AI_HANDOFF.md`, `NEXT_TURN.md`,
+    `AI_SEQUENCE.md`, `.ai/roles/ROLE_ASSIGNMENT.md`, the review, security and Master captures
+    and their `.jsonl` files, old names included, and `VERIFY_LAST.json`) are kept before every
+    Implementer, Reviewer and Master turn the harness runs, and right after the agent
+    process ends, on every path, each one the turn did not own is put back, or deleted if it
+    did not exist, with a `BOUNDARY` message that names it. An Implementer owns the code and
+    `AI_HANDOFF.md` outside its Status; a Reviewer or Master turn owns only its capture. A
+    Reviewer or Master turn that wrote anything else is refused (exit 5) and its capture is
+    discarded, whichever tool ran it.
+  - Each capture is bound to the run that wrote it (above), so a capture written after the
+    turn, by any hand, is refused too. A Reviewer or Master process could still write its
+    own capture and an evidence-shaped line, then exit non-zero, and both were kept. Now a
+    failed, timed-out or refused turn leaves no capture, and every evidence-shaped line in
+    the turn's own `.jsonl` is removed after the turn, before the harness appends its record;
+    `review-apply` and `master-apply` trust only that record.
+  - An Implementer could write a second `## Status` section with `REVIEW_DONE`; the parser
+    joined the two and the later State won. Now a turn that wrote a second copy of a section
+    the gates read (Status, Changed Files,
+    Last Update, Task Actors, Plan) gets its pre-turn Status back and the extra copies
+    removed, the result is read back and refused if it still is not a state an Implementer
+    may leave, and review, commit and release refuse a document with such a duplicate (Bash
+    `commit-check` too).
+  - The restore after a turn now runs in `finally`, so an adapter that throws after the agent
+    ran still puts everything back, and a file that cannot be put back stops the command.
+  - Fixed, before this version too: a critical task's review records did not bind the sources
+    of staged renames, so a deletion staged after both passes was committed under the old
+    approvals. Every review record now binds them, as `MISSING` when moved away, with the
+    same helper the Verifier uses; such a deletion makes both records stale.
+  - An Implementer could make its own task quick during its turn, by editing the line or
+    running `preset -Set quick -Yes`, and skip the review. `preset -Set quick` now takes a
+    typed `quick` only, and every Implementer turn that `cycle`, `run-next` and `loop` start
+    is checked at its end (the next three items).
+  - Fixed, also for standard and critical tasks before this version: an Implementer turn
+    could end its own task at `REVIEW_DONE / Waiting For: User`, and a separate-tool commit
+    accepted it with no review. A turn may now end only unchanged, at `READY_FOR_REVIEW`,
+    `PLAN_READY_FOR_REVIEW`, `QUESTION_FOR_MASTER`, `RE_GATE_REQUESTED`, `BLOCKED` or
+    `WAITING_FOR_USER`, or at `IMPLEMENTED / Waiting For: User` on a task that was quick before
+    the turn and still is. Anything else goes to `READY_FOR_REVIEW / Waiting For: Reviewer`,
+    with a `BOUNDARY` message.
+  - The Task Preset and Authorized Operations lines a turn changed are put back as they were
+    before it (a raise to critical is kept), so deleting `Authorized Operations: database`
+    no longer turns a critical task quick.
+  - The effective level never ends a turn lower than it started, whichever line changed: a
+    quick task over the cap whose Changed Files the turn trimmed stays standard.
+  - A hand-edited `VERIFY_LAST.json` that claimed PASS was accepted. Now `commit-approved`
+    and `release` run the checks themselves for a quick task, and the record only feeds the
+    preview. Tested for both commands.
+  - A release from `HEAD` looked only at the files the commit added, so
+    `auth/app.js -> src/app.js` committed by hand released as quick. Now `HEAD`'s whole
+    change set counts, rename and copy sources included, with `--find-copies-harder` so a
+    copy of an unchanged file counts by its source too; a root commit is never quick.
+  - After a quick commit, the `verify` the release preview asked for could not satisfy it.
+    A PASS bound to the clean `HEAD` now counts.
+  - A deletion staged after `verify` (git then reports a rename) left the record PASS. The
+    record now binds rename sources, a moved-away path as `MISSING`.
+  - `src/A.js` and `src/a.js` were folded into one path, so one file's bytes were never
+    bound. The path set is now ordinal and case-sensitive.
+  - The installed `SKILL.md` lacked the "Model choice follows the work" paragraph of the
+    repository's copy; the templates now carry it, and the four copies are byte-identical.
+  - `HANDOFF_VERIFY_SKIP=test` turned failing tests into a quick task's PASS. A quick gate
+    (the preview in `commit-check` and `release-check`, and the checks `commit-approved` and
+    `release` run themselves) now refuses any result with a skipped check and names
+    `HANDOFF_VERIFY_SKIP`. Plain `verify` keeps the skip for reporting.
+  - Fixed, before this version too: on a standard task under separate-tool, `commit-approved`
+    and `release` never checked the reviewed bytes again, so a file rewritten after
+    `review-apply` (by a `verify` whose build writes it, for example) was committed unreviewed.
+    When this task's code review left a harness record, `commit-check`, `commit-approved`,
+    `release-check` and `release` now check that record against the bytes on disk, rename
+    sources included, and refuse a stale review. A `REVIEW_DONE` with no harness record
+    for this task (set by hand, or a review in a chat window) is not checked, as before.
+  - Bash counted a duplicated section without dropping a UTF-8 BOM before the first line,
+    while its section reader dropped it. Both now drop it, as PowerShell does.
+  - A last line with no line end that the turn left in its `.jsonl` could swallow the
+    harness record. The harness ends the file first, then reads the record back and refuses
+    loudly if it does not parse on a line of its own.
+  - npm read `npm_config_script_shell` from the environment, so a program that exits 0 as the
+    script shell turned a failing test into a quick task's PASS. The Verifier now starts npm
+    with no `npm_config_*` variable (any case) and with `--script-shell` set to npm's default
+    by full path. A task whose change set includes `.npmrc`, `.yarnrc`, `.yarnrc.yml` or
+    `.pnpmrc`, at any depth, is not quick (shown as `standard (quick declared, the task
+    changes .npmrc)`), in Bash too.
+  - A single-vendor standard task with a rename could not be released after its commit: the
+    clean-HEAD check left out the rename's source the review record held. And copy sources
+    are no longer part of any review or Verifier binding, before or after the commit (a copy
+    leaves its source unchanged); they still count for the level and the 5-file cap, so a copy
+    out of a sensitive folder still releases as critical. In short: evidence binds rename
+    sources; rename and copy sources both count for sensitivity and the 5-file cap.
+  - An Implementer turn on a quick task could replace an ignored `node_modules/.bin` shim
+    with a stub that exits 0, or add an ignored `.npmrc` with `ignore-scripts=true`; git and
+    the snapshots saw neither, so the fresh checks passed and `commit-approved` committed.
+    Now, before and after every Implementer turn on a task that is quick before it (`cycle`,
+    `run-next`, `loop`), the harness takes SHA-256 hashes of the bytes of every file under
+    every `node_modules` at any depth (except `node_modules/.cache` and `node_modules/.vite`,
+    which tools rewrite on their own), every `.npmrc`, `.yarnrc`, `.yarnrc.yml` and `.pnpmrc`
+    in the project, tracked or ignored, the user's `~/.npmrc` and npm's global `npmrc` in its
+    default place; `.git` is not walked. Any difference writes `- Quick Hold: the agent turn
+    changed verification inputs: <first path>` to the Status, carried like the Task Preset
+    line, so a later turn that deletes it gets it back. The task shows as `standard (quick
+    declared, ...)` (in Bash too), the turn ends at `READY_FOR_REVIEW`, and `commit-check`,
+    `commit-approved`, `release-check` and `release` refuse while it stands, naming `npm ci`
+    and the typed `preset -Set quick`, the only thing that clears it. The Verifier's npm runs
+    also pass `--ignore-scripts=false`, so an `.npmrc` cannot skip a check's pre-script.
+  - The npm settings held aside around a Verifier run were kept in a case-insensitive table,
+    so on Unix `npm_config_cache` and `NPM_CONFIG_CACHE` merged and only one was put back.
+    They are now held by exact name. Windows has one variable for both spellings, so the test
+    feeds the helper a Unix-style environment rather than reproducing it through the process.
+  - A quick turn could swap the shim, then make a forged `NEXT_TURN.md` read-only: the put-back
+    failed and the command stopped before the fingerprint and the Status repair, leaving the
+    task quick at `IMPLEMENTED`. Now a read-only flag, and then the access list
+    (`icacls /reset`), is reset before a file is put back a second time, and every step after
+    an Implementer turn runs in its own `try` and reports success: the protocol restore, the
+    Verifier record, the fingerprint and the Status repair (a missing Status is a failure, no
+    longer "nothing to do").
+  - Two holds now. A Quick Hold (Status line) says the files the Verifier runs may have
+    changed, and holds a quick task only. An **integrity hold** says the harness could not
+    finish the boundary of an agent turn (Implementer, Reviewer or Master): a file it could
+    not put back, `.git` changed, a Status it could not repair. A standard turn that forged
+    `REVIEW_LAST.md` and denied its owner write and permission changes made the put-back fail,
+    and the hold was inert at standard, so `review-apply` and `commit-approved` used the
+    forged review. The integrity hold refuses `review-apply`, `master-apply`, `commit-check`,
+    `commit-approved`, `release-check` and `release` at every level (Bash `commit-check`
+    too); a preset change never clears it; only the new typed `integrity-clear` does.
+  - `integrity-clear` restores nothing (owner decision after review 10, which found that a
+    restore from the hold's own record ran on bytes a turn could shape, and did not repair the
+    Status). The hold records only the reason and the time. The user checks and restores the
+    protocol files and `.git` with git; `integrity-clear` prints the reason and the files to
+    check, refuses while a protocol file cannot be written or `AI_HANDOFF.md` lacks exactly one
+    sound Status section, asks for a typed `clear`, and removes every copy of the hold.
+  - A Reviewer or Master turn's evidence lines that could not be removed after the restore
+    check had passed, or a capture that could not be discarded (a read-only flag or access
+    list the turn set, even after the reset), let review-apply accept forged evidence with no
+    hold. Both are now an integrity hold.
+  - A turn could point `.git` elsewhere (a gitfile to a copy of the metadata), so a hold
+    written in the old git directory was missed. Every agent turn now records what `.git` is
+    and where it resolves; a change is an integrity failure (a gitfile is written back), the
+    git directory is resolved fresh each time, and the hold is written to
+    `HANDOFF_INTEGRITY_HOLD.json` in the project, which every command reads whatever `.git`
+    says, as well as to the git directory before and after the turn. Anything at either path
+    is a hold, so a turn cannot block the write without leaving one.
+  - `node_modules` as a junction or symlink to an ignored folder in the project was recorded
+    by its target name only, so a shim swapped through the target went unseen. A link in the
+    fingerprint's scope whose target is inside the project is now walked (once per real
+    folder); a target outside the project is still recorded by name only. A link to the
+    project folder itself or to a folder that holds it (which a walk would skip, so a root
+    `.bin` escaped) is a Quick Hold by itself.
+  - When the agent process ended normally, its job object was closed without stopping its
+    children, so a detached child could swap the shim after the fingerprint. The job is now
+    created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and no breakaway flag, and it is
+    terminated at every turn's end, normal or not: the Implementer turns, the Claude Code
+    Reviewer and Master turns, and now the Codex Reviewer and Master turns, which had no job.
+    A turn of any kind, at any level, whose process could not be placed in a job, or whose
+    job could not be ended, ends in an integrity hold (a quick task gets its Quick Hold too);
+    the Reviewer and Master paths and a standard Implementer turn used to go on. A process
+    that ends before it can be placed in its job (a very short turn) has what it started
+    looked up by parent process id and stopped, as a best effort only, not containment. pwsh off Windows has no job object: there "no
+    job" is not a hold for standard, critical, Reviewer or Master turns, which go on as in
+    v3.20.1; a quick turn ends with a Quick Hold. The agent process itself is killed at the
+    turn's end (on a timeout too) and its end confirmed; if it cannot be confirmed, that is an
+    integrity hold at every level. The processes found under it before the kill are then
+    stopped as a best effort (a failure is a warning).
+  - A `-TimeoutSeconds` too large for the wait (over 2147483) made the wait throw after the
+    agent had started, so the agent was never stopped. It is now refused before anything
+    runs. A wait that fails anyway counts as a timeout and is an integrity hold, and every
+    turn boundary first stops an agent process that is still running (also an integrity
+    hold).
+  - `integrity-clear` accepted any Status with a State and a Waiting For line, `State:
+    GARBAGE` or two State lines included. It now needs exactly one State and one Waiting For
+    line, a State of this protocol and a Waiting For of Master, Implementer, Reviewer or User.
+  - Bash allowed the commit of a held task still declared quick at `REVIEW_DONE`; PowerShell
+    refused it. One rule now, in both shells: a held task still declared quick is never
+    committed; after `preset -Set standard` it goes through a normal review and commits as
+    standard.
+- **Bash.** `status` shows quick, the over-cap fallback and a Quick Hold (Bash runs no agent
+  turn, so it reads the hold handoff.ps1 wrote and never fingerprints). `commit-check` refuses a quick
+  task and points to PowerShell, refuses a held task still declared quick, and refuses at
+  every level while an integrity hold stands. `_sensitive_path_area` is unchanged.
+- **Docs.** README, HOW_IT_WORKS, QUICKSTART, COMMANDS.md, `MASTER.md` (Task Preset
+  section), `IMPLEMENTER.md` and the `CLAUDE.md` template describe quick. To keep the
+  Master's mandatory reads inside the Context Budget test, one measurement was removed from
+  the Context Budget's Model bullet (that the strongest model used the usage window about
+  five times faster); no rule changed.
+- **Tests.** 171 more PowerShell checks and 13 more Bash checks than v3.20.1; 1581
+  PowerShell + 134 Bash protocol tests, 0 failures (one expected SKIP, the literal-quote
+  path).
+- **Not verified:** against a live Codex or a live Claude Code Implementer; the tests use a
+  stand-in Claude Code CLI that edits a file and writes the handoff, and the real
+  `package.json` checks of a fixture. The typed `quick` prompt itself: a test cannot give a
+  console prompt without redirecting input, so only the refusals are tested, and the step
+  that moves a quick task from `READY_FOR_REVIEW` to `IMPLEMENTED` is reached only through
+  it. The roles window's Depth menu on a desktop: its script is generated, parsed and
+  checked, and it was never shown.
+- **Known limits.** An agent with a real interactive terminal cannot be told apart from the
+  user, so it could type `quick`. A Task Preset line written by hand outside a harness turn
+  (by the user, or by an agent in a chat window) is trusted, as every Status line is; only a
+  change during a `cycle` or `loop` turn is undone. The record is a local file with no
+  secret behind it, which is why the commit runs the checks again; in a project whose checks
+  are the protocol suite, that is a long run at commit and at release, and the Verifier after
+  a quick turn runs the whole suite too. The 5-file cap counts paths, not lines. Areas are
+  decided by path alone: content copied out of a sensitive file into a new path is not
+  detected before the commit (git status cannot see a copy of an unchanged file); after the
+  commit, a release counts such a copy by its source. The end-of-turn boundary covers the
+  turns the harness runs (`cycle`, `run-next`, `loop`), and the protocol-file restore covers
+  the turns of `cycle`, `run-next`, `loop`, `review-run` and `master-run`; a turn taken in a chat
+  window is not checked when it ends, a harness killed mid-turn restores nothing, and a file
+  the user or an agent writes by hand outside a harness turn is trusted as every Status line
+  is. The records are local files with no secret behind them: this stops an agent turn the
+  harness runs, not a person at the keyboard. A `REVIEW_DONE` with no harness record for the
+  task (set by hand, or a review taken in a chat window) is trusted at commit as before
+  v3.20.2: then nothing ties the commit to the bytes reviewed, and a deletion staged as the
+  source of a rename can reach the commit unreviewed, because the commit scope check compares
+  Changed Files with the destinations git status shows. With a harness record (every
+  `review-run`), a changed reviewed file or such a deletion makes the review stale and the
+  commit is refused. A project or user `.npmrc` that neither the task nor a quick task's
+  Implementer turn changed is the user's own configuration and is trusted, as are
+  environment variables other than `npm_config_*` that change how a check runs
+  (`NODE_OPTIONS`, for example). The Quick Hold fingerprint covers the project and the two
+  npmrc files named above only: changes outside the project (PATH folders, global installs,
+  the node binary, a linked package's target) are not detected and rest on the agent's
+  sandbox; `node_modules/.cache` and `node_modules/.vite` are not checked; only the
+  Implementer turns of a task that is quick before the turn are fingerprinted; and on a
+  large dependency tree each quick turn takes longer, because of the hashing. A new task
+  (`start`, `task-next`, the next row of a sequence) starts without the Quick Hold line, as
+  it starts without quick; an integrity hold stays until the typed `integrity-clear`, and
+  the user, not the harness, decides which bytes are right. A turn that blocks every place
+  the hold can be written (the project folder and the git directory) leaves the hold
+  unrecorded; the command then says so and stops. pwsh off Windows: an agent's descendants
+  are not reliably stopped when its turn ends, so quick is in effect unavailable there, and
+  standard and critical turns rest on the review and the agent's sandbox.
+  The job object stops every process the agent started inside its tree; one started outside
+  it through the operating system (a scheduled task, a service, cron, launchd) is not
+  stopped and rests on the agent's sandbox, as does a child started in the moment between
+  the agent process starting and its being placed in the job. Edits to `package.json` scripts are
+  part of the diff the user approves on a quick task. A critical task's records and a quick
+  task's Verifier record bind it
+  too.
+  A file the turn locks (deny write and permission changes to its owner) is tested for an
+  Implementer turn; a test switch (`HANDOFF_TEST_BOUNDARY_FAIL`) stands in for a restore that
+  throws, evidence lines or a capture that cannot be removed, and a job the system refuses
+  or cannot end (tested on `review-run` and on Implementer turns; `master-run` shares the
+  code). The typed `integrity-clear` itself is reached only through its prompt, so its
+  refusals are tested and its success path is covered by a source check.
+
 ## 3.20.1 - Two Reviews Where It Counts
 
 - **Upgrade note: a task that touches a sensitive area now needs two reviews through the

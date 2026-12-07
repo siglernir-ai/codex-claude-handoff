@@ -30,6 +30,7 @@
 /HANDOFF_UI_WINDOW.json
 /HANDOFF.cmd
 /VERIFY_LAST.json
+/HANDOFF_INTEGRITY_HOLD.json
 
 # Agent MCP configuration - holds API keys and access tokens in plain text.
 # This protocol requires Codex and Claude Code in the same repository, so their

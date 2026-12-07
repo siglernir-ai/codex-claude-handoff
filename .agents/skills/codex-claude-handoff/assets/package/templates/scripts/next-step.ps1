@@ -275,7 +275,7 @@ elseif ($State -eq "IMPLEMENTED") {
     Write-Host "=== Next Action ==="
     Write-Host "Actor:  User"
     Write-Host "Action: Review the work. Commit if satisfied, or ask the Reviewer to review first."
-    Write-Host "Commit: ALLOWED - no Reviewer review was required for this task."
+    Write-Host "Commit: only a quick task commits from IMPLEMENTED, after a Verifier PASS for these bytes (handoff.ps1 commit-check); any other task needs its review first."
     Write-Host "Stop:   User Release Authorization - approve the release; running the commit is an Operator Manual Action."
     $ActionLine = "Review the work. Commit if satisfied, or ask the Reviewer to review first."
     $AfterLine = "No handoff update required. Commit only the files listed under Changed Files."

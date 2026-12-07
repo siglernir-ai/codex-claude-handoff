@@ -21,7 +21,7 @@ and budget limits; general question dialogue still advances through explicit tur
 
 > **New here? Read [START_HERE.md](START_HERE.md) first** - what this is, what it refuses to do, and why it blocks you.
 
-> **Current release: v3.20.1 public beta.** The project-local skill is opt-in by default. Selecting
+> **Current release: v3.20.2 public beta.** The project-local skill is opt-in by default. Selecting
 > `codex-claude-handoff` through `/skills` activates the bounded Codex -> Claude Code -> Codex
 > review workflow. Ordinary Codex requests remain ordinary unless the project owner
 > explicitly installs the optional always-on root instructions.
@@ -74,7 +74,7 @@ As a direct Windows alternative, open PowerShell in the project folder and run t
 pinned bootstrap command below. It uses the current folder automatically:
 
 ```powershell
-$setup = Join-Path $env:TEMP "codex-claude-handoff-setup.ps1"; Invoke-WebRequest "https://raw.githubusercontent.com/siglernir-ai/codex-claude-handoff/v3.20.1/bootstrap.ps1" -OutFile $setup; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setup
+$setup = Join-Path $env:TEMP "codex-claude-handoff-setup.ps1"; Invoke-WebRequest "https://raw.githubusercontent.com/siglernir-ai/codex-claude-handoff/v3.20.2/bootstrap.ps1" -OutFile $setup; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setup
 ```
 
 Then verify the local install from the same PowerShell window:
@@ -709,7 +709,7 @@ Each task has a depth level: one line in the Status section of `AI_HANDOFF.md`,
 written before v3.20.1 behaves exactly as it did. Two lines, or any other value, make
 `review-check`, `review-run`, `review-apply`, `commit-check`, `commit-approved`,
 `release-check` and `release` refuse until the line is fixed with
-`.\scripts\handoff.ps1 preset -Set <standard|critical>`.
+`.\scripts\handoff.ps1 preset -Set <standard|critical|quick>`.
 
 - **The level can only go up.** A task whose changed files touch a sensitive area is
   `critical` whatever the line says, and `status` says why, for example
@@ -743,6 +743,115 @@ written before v3.20.1 behaves exactly as it did. Two lines, or any other value,
 - `work`, `status` and the commit plan show the level; for a critical task they also say
   which pass is next and which records exist. In Bash, `status` shows the level and
   `commit-check` refuses a critical task and points to PowerShell.
+
+### Task Preset: `quick` (since v3.20.2)
+
+`- Task Preset: quick` is the light path for a small change: the Implementer, then the
+Verifier, then you. No independent Reviewer runs, and `work`, `status`, `preset` and the
+commit plan say so out loud: `quick - no independent review. You are the reviewer.`
+
+- **You set it, at a prompt.** `.\scripts\handoff.ps1 preset -Set quick` asks you to type
+  `quick`. It refuses `-Yes` and a shell whose input is redirected or that runs without a
+  console prompt, which is how an agent runs a command; raising to `standard` or `critical`
+  keeps `-Yes`. The `Depth` row of the roles window opens a PowerShell window for that prompt.
+  The Master may propose quick (`TASK_PRESET: quick`), but `master-apply` never writes it: it
+  keeps the level and prints the command for you. After every Implementer turn, `cycle` and
+  `loop` check its boundary and say so when they act: Task Preset and Authorized Operations
+  lines the turn changed are put back (a raise to `critical` is kept), the effective level
+  never ends lower than it started, and a turn that ends anywhere an Implementer may not end
+  it (`REVIEW_DONE` above all) goes to `READY_FOR_REVIEW`. Only a task that was quick before
+  the turn, and still is, takes the quick path after it. Before every agent turn the harness
+  runs (Implementer, Reviewer, Master), the protocol's own files are kept, and whatever the
+  turn was not allowed to write (a capture, a record, `VERIFY_LAST.json`, the Status) is put
+  back after it; `review-apply` and `master-apply` apply only a capture the harness wrote in its
+  run.
+- **Never on a sensitive task.** `preset -Set quick` refuses while a sensitive path or
+  `Authorized Operations: database` is there, and a sensitive path that appears later makes
+  the task `critical` whatever the line says.
+- **Not with package-manager configuration.** A task whose change set includes `.npmrc`,
+  `.yarnrc`, `.yarnrc.yml` or `.pnpmrc` is not quick: that file changes what the checks run
+  without showing in the code you review. The Verifier also runs npm without any
+  `npm_config_*` setting from the environment, with npm's default script shell and with
+  `--ignore-scripts=false`.
+- **Not after a turn that changed what the checks run.** git does not show `node_modules`
+  or an ignored `.npmrc`, so before and after every Implementer turn on a quick task the
+  harness hashes (SHA-256 of the bytes) every file under every `node_modules` folder at any
+  depth, except the caches `node_modules/.cache` and `node_modules/.vite`; every `.npmrc`,
+  `.yarnrc`, `.yarnrc.yml` and `.pnpmrc` in the project, tracked or ignored; your
+  `~/.npmrc`; and npm's global `npmrc` in its default place. If any of them changed, the
+  turn writes `- Quick Hold: ...` to the Status, the task is shown as
+  `standard (quick declared, the agent turn changed verification inputs: <first path>)`,
+  goes to `READY_FOR_REVIEW`, and `commit-check`, `commit-approved`, `release-check` and
+  `release` refuse it while the hold stands and the task is still declared quick, at
+  `IMPLEMENTED` or at `REVIEW_DONE` alike (Bash too). An agent turn cannot remove the line;
+  only your typed `preset -Set quick` does. Reinstall the dependencies first (`npm ci`),
+  check the change, then set quick again. Or run `preset -Set standard`: the task then goes
+  through a normal review and commits as standard once it is `REVIEW_DONE`.
+  A link inside `node_modules` (or `node_modules` itself as a link) to a folder in the
+  project is followed; a link to the project folder itself, or to a folder that holds the
+  link, is a hold by itself (`a node_modules link loops back into the project`). A quick turn
+  whose files could not be fingerprinted ends with a Quick Hold too. Every agent turn the
+  harness runs (Implementer, Reviewer, Master; Codex or Claude Code) runs in a Windows job
+  object that is ended when the turn ends, so every process the agent started inside it
+  stops then. A turn whose processes could not be held in a job, or whose job could not be
+  ended, ends in an integrity hold (below), at any level. The one exception is an agent
+  process that ended before it could be placed in its job (a very short turn): what it
+  started is stopped by parent process id, as a best effort only. A wait for the agent
+  process that fails is also an integrity hold, and `-TimeoutSeconds` is capped at
+  2147483. pwsh off Windows has no job
+  object: there the agent process itself is killed when its turn ends (an agent whose end
+  cannot be confirmed is an integrity hold), but the processes it started are only stopped
+  as a best effort (by parent process id) and may outlive the turn, so a quick turn ends with a Quick Hold (quick is in
+  effect unavailable there), while standard and critical turns go on and rest on the review
+  and the agent's sandbox. Changes outside the
+  project (PATH folders, global installs, the node binary) are not seen; they rest on the
+  agent's sandbox. On a large dependency tree, the hashing makes each quick turn longer.
+- **At most 5 changed files**, counted on the same paths as the sensitive check (Changed
+  Files and `git status`, rename sources too, letter case kept). With more, the task is shown
+  and gated as standard, for example `Task Preset:  standard (quick declared, 7 files > 5)`.
+- **The flow.** After the Implementer turn, `cycle`, `run-next` and `loop` run the Verifier
+  at once and stop at `IMPLEMENTED / Waiting For: User`. You read the diff and commit.
+  `review-check`, `review-run` and `review-apply` refuse a quick task; for a review, run
+  `preset -Set standard`, which moves an `IMPLEMENTED` quick task to `READY_FOR_REVIEW`. A
+  window Implementer ends a quick task at `IMPLEMENTED`; if it left it at `READY_FOR_REVIEW`,
+  `preset -Set quick` (at the prompt) moves it.
+- **What the commit needs.** `commit-check` and `release-check` preview it from the stored
+  record (`VERIFY_LAST.json`): `STALE`, `FAIL`, `NO CHECKS`, `NOT RUN`, `NO RECORD` and
+  `UNREADABLE` all refuse and name `verify`. The record binds rename sources too, so a
+  deletion staged after `verify` makes it stale. `commit-approved` and `release` do not rest
+  on the record: they run the project's checks again at that moment, on what they are about
+  to commit or release, and go on only on that PASS and your token. A standard or critical
+  task at `IMPLEMENTED` is refused as before. Releasing a quick commit already made counts
+  `HEAD`'s whole change set against its parent, rename and copy sources included; a root
+  commit is never quick. Once committed, the task is finished: `task-next` and `start` open
+  the next one at standard. A release from `HEAD` counts copies whose source did not change
+  too; before a commit, a copy of an unchanged sensitive file into a new path is not seen,
+  because only paths are classified.
+- In Bash, `status` shows the level, a Quick Hold included, and `commit-check` refuses a
+  quick task and points to PowerShell.
+
+### `integrity-clear` (since v3.20.2)
+
+After every agent turn the harness runs (Implementer, Reviewer, Master), it puts back the
+protocol files the turn had no right to change and cleans the turn's capture. If it cannot
+(a file it cannot write even after resetting its read-only flag and its access list, a
+capture or evidence line it cannot remove, `.git` pointing somewhere else, a Status it
+cannot repair, processes it could not hold in a job object), it writes an **integrity hold**
+and stops (exit 6):
+
+- The hold is `HANDOFF_INTEGRITY_HOLD.json` in the project and `handoff-integrity-hold` in the
+  git directory, both before and after the turn. It records only the reason and the time.
+  Anything at either path is a hold.
+- While it stands, `review-apply`, `master-apply`, `commit-check`, `commit-approved`,
+  `release-check` and `release` refuse at every level, Bash `commit-check` too. A preset
+  change does not clear it, and a later turn that deletes it gets it back.
+- **You restore the files.** The harness cannot know which bytes are right after a turn it
+  could not finish, so it restores nothing. Check the protocol files and `.git` yourself
+  (`git status`, `git diff`; put back from git what is wrong).
+- `.\scripts\handoff.ps1 integrity-clear` then lifts it. It prints the reason and the files
+  to check, refuses while a protocol file cannot be written or `AI_HANDOFF.md` lacks exactly
+  one sound Status section, and asks you to type `clear` (it refuses `-Yes` and a shell
+  without a prompt). It then removes every copy of the hold, and nothing else.
 
 ### `verify [-TimeoutSeconds N]` (the Verifier, since v3.20.0)
 
@@ -847,8 +956,10 @@ The record, `VERIFY_LAST.json` (local, gitignored, never committed):
   `IMPLEMENTED`: `PASS ... (same tree, <time>)`, `FAIL`, `NO CHECKS`, `NOT RUN`, `STALE`,
   `UNREADABLE`, or `NO RECORD` in a subfolder of a repository. `doctor` names the checks
   `verify` would run, without running them.
-- **It reports; it does not block.** In this version no exit code and no gate depends on
-  the record. `review-run` writes it before the Reviewer starts, so a read-only Reviewer turn
+- **It reports, except for a quick task.** No gate of a standard or critical task depends
+  on the record. A quick task's `commit-check` and `release-check` preview the commit from it,
+  and its `commit-approved` and `release` run the checks again and go on only on that PASS
+  (since v3.20.2). `review-run` writes it before the Reviewer starts, so a read-only Reviewer turn
   that rewrites it is refused like one that edits the code; after any read-only boundary
   violation (`review-run` or `master-run`, exit 5) the record is deleted.
 - **What the harness guarantees, and what it does not.** An automated Implementer turn

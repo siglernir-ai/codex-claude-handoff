@@ -211,7 +211,7 @@ _sensitive_path_area() {
     return 0
 }
 
-PRESET_LOCAL_IGNORED="AI_HANDOFF.md NEXT_TURN.md USER_REQUEST.md HANDOFF_LOOP.log AI_SEQUENCE.md HANDOFF_RUN.json REVIEW.jsonl REVIEW_LAST.md REVIEW_SECURITY.jsonl REVIEW_SECURITY_LAST.md MASTER.jsonl MASTER_LAST.md IMPLEMENTER.jsonl IMPLEMENTER_LAST.md IMPLEMENTER_COMMAND.md CODEX_REVIEW.jsonl CODEX_REVIEW_LAST.md CODEX_MASTER.jsonl CODEX_MASTER_LAST.md CLAUDE_IMPLEMENTER.jsonl CLAUDE_IMPLEMENTER_LAST.md CLAUDE_IMPLEMENTER_COMMAND.md VERIFY_LAST.json .ai/roles/ROLE_ASSIGNMENT.md"
+PRESET_LOCAL_IGNORED="AI_HANDOFF.md NEXT_TURN.md USER_REQUEST.md HANDOFF_LOOP.log AI_SEQUENCE.md HANDOFF_RUN.json REVIEW.jsonl REVIEW_LAST.md REVIEW_SECURITY.jsonl REVIEW_SECURITY_LAST.md MASTER.jsonl MASTER_LAST.md IMPLEMENTER.jsonl IMPLEMENTER_LAST.md IMPLEMENTER_COMMAND.md CODEX_REVIEW.jsonl CODEX_REVIEW_LAST.md CODEX_MASTER.jsonl CODEX_MASTER_LAST.md CLAUDE_IMPLEMENTER.jsonl CLAUDE_IMPLEMENTER_LAST.md CLAUDE_IMPLEMENTER_COMMAND.md VERIFY_LAST.json HANDOFF_INTEGRITY_HOLD.json .ai/roles/ROLE_ASSIGNMENT.md"
 
 # The task's changed files, one per line: the declared Changed Files (parsed as commit-check
 # parses them) and what git status shows, local coordination files excluded. Both, so neither
@@ -266,12 +266,39 @@ _preset_paths() {
 }
 
 # Sets PRESET_OK (true/false), PRESET_ERROR, PRESET_EFFECTIVE and PRESET_DISPLAY.
+# v3.20.2 (review fix): the integrity hold handoff.ps1 writes when it could not finish the
+# boundary of an agent turn: anything at HANDOFF_INTEGRITY_HOLD.json in the project or at
+# handoff-integrity-hold in the git directory (resolved now). Prints its reason, or nothing.
+_integrity_hold_reason() {
+    local gd path reason=""
+    gd="$(git rev-parse --absolute-git-dir 2>/dev/null || true)"
+    for path in "HANDOFF_INTEGRITY_HOLD.json" ${gd:+"$gd/handoff-integrity-hold"}; do
+        [ -e "$path" ] || continue
+        if [ -f "$path" ] && [ -r "$path" ]; then
+            reason="$(tr -d '\r\n' < "$path" 2>/dev/null | sed -n 's/.*"reason"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+        fi
+        [ -n "$reason" ] || reason="an integrity hold whose record cannot be read ($path)"
+        printf '%s\n' "$reason"
+        return 0
+    done
+    return 1
+}
+
 _task_preset_state() {
-    local status line low count=0 value="" raw="" reasons=() toks=() p tok ops first
+    local status line low count=0 value="" raw="" reasons=() toks=() p tok ops first hold=""
     status="$(_section_content "Status")"
     while IFS= read -r line; do
         low="$(printf '%s' "$line" | tr '[:upper:]' '[:lower:]')"
         case "$low" in
+            "- quick hold:"*)
+                # v3.20.2 (review fix): the hold handoff.ps1 writes after an agent turn changed
+                # the files the Verifier runs; the first one counts, as there.
+                if [ -z "$hold" ]; then
+                    hold="${line:13}"
+                    hold="${hold#"${hold%%[![:space:]]*}"}"
+                    hold="${hold%"${hold##*[![:space:]]}"}"
+                fi
+                ;;
             "- task preset:"*)
                 count=$((count + 1))
                 raw="${line:14}"
@@ -284,16 +311,23 @@ _task_preset_state() {
     PRESET_OK=true PRESET_ERROR="" PRESET_DECLARED="standard"
     if [ "$count" -gt 1 ]; then
         PRESET_OK=false
-        PRESET_ERROR="AI_HANDOFF.md Status declares 'Task Preset:' $count times. Keep exactly one line, '- Task Preset: standard' or '- Task Preset: critical'. Fix it with: pwsh scripts/handoff.ps1 preset -Set <standard|critical>"
+        PRESET_ERROR="AI_HANDOFF.md Status declares 'Task Preset:' $count times. Keep exactly one line, '- Task Preset: standard', '- Task Preset: critical' or '- Task Preset: quick'. Fix it with: pwsh scripts/handoff.ps1 preset -Set <standard|critical|quick>"
     elif [ "$count" -eq 1 ]; then
         case "$value" in
-            standard|critical) PRESET_DECLARED="$value" ;;
+            standard|critical|quick) PRESET_DECLARED="$value" ;;
             *) PRESET_OK=false
-               PRESET_ERROR="AI_HANDOFF.md Status declares 'Task Preset: $raw'. The value must be standard or critical. Fix it with: pwsh scripts/handoff.ps1 preset -Set <standard|critical>" ;;
+               PRESET_ERROR="AI_HANDOFF.md Status declares 'Task Preset: $raw'. The value must be standard, critical or quick. Fix it with: pwsh scripts/handoff.ps1 preset -Set <standard|critical|quick>" ;;
         esac
     fi
+    PRESET_HOLD="$hold"
+    local file_count=0 config_hit="" leaf
     while IFS= read -r p; do
         [ -n "$p" ] || continue
+        file_count=$((file_count + 1))
+        # v3.20.2 (review fix): a package-manager config file in the change set makes the task
+        # ineligible for quick, as handoff.ps1 decides it.
+        leaf="$(printf '%s' "${p##*[/\\]}" | tr '[:upper:]' '[:lower:]')"
+        case "$leaf" in .npmrc|.yarnrc|.yarnrc.yml|.pnpmrc) [ -z "$config_hit" ] && config_hit="$p" ;; esac
         if [ -n "$(_sensitive_path_area "$p")" ]; then reasons+=("$p"); fi
     done < <(_preset_paths | LC_ALL=C sort -u)
     while IFS= read -r line; do
@@ -314,6 +348,26 @@ _task_preset_state() {
     done <<< "$status"
     PRESET_EFFECTIVE="$PRESET_DECLARED"
     PRESET_DISPLAY="$PRESET_DECLARED"
+    # A quick task under a hold is never committed while it is still declared quick, at
+    # IMPLEMENTED or after a review; preset -Set standard sends it through a normal review.
+    PRESET_HELD=false
+    if [ "$PRESET_DECLARED" = "quick" ] && [ -n "$hold" ] && [ ${#reasons[@]} -eq 0 ]; then PRESET_HELD=true; fi
+    # v3.20.2: quick, as handoff.ps1 decides it: at most 5 changed files (the same path set),
+    # never on a sensitive task; over the cap it is shown, and gated, as standard.
+    if [ "$PRESET_DECLARED" = "quick" ]; then
+        if [ "$file_count" -gt 5 ]; then
+            PRESET_EFFECTIVE="standard"
+            PRESET_DISPLAY="standard (quick declared, $file_count files > 5)"
+        elif [ -n "$hold" ]; then
+            PRESET_EFFECTIVE="standard"
+            PRESET_DISPLAY="standard (quick declared, $hold)"
+        elif [ -n "$config_hit" ]; then
+            PRESET_EFFECTIVE="standard"
+            PRESET_DISPLAY="standard (quick declared, the task changes $config_hit)"
+        else
+            PRESET_DISPLAY="quick - no independent review. You are the reviewer."
+        fi
+    fi
     if [ ${#reasons[@]} -gt 0 ]; then
         PRESET_EFFECTIVE="critical"
         first="${reasons[0]}"
@@ -526,7 +580,7 @@ _commit_status_text() {
     fi
     case "$STATE" in
         REVIEW_DONE) echo "ALLOWED - the Reviewer attested technical readiness; the remaining step is your commit authorization. Commit only the files listed under Changed Files." ;;
-        IMPLEMENTED) echo "ALLOWED - no Reviewer review required. Review the work before committing." ;;
+        IMPLEMENTED) echo "Blocked - IMPLEMENTED is committed only on a quick task, after a Verifier PASS; any other task goes to READY_FOR_REVIEW for its review." ;;
         *)           echo "Blocked - $STATE requires action before committing." ;;
     esac
 }
@@ -628,8 +682,14 @@ cmd_status() {
     echo "Task Preset:  $PRESET_DISPLAY"
     if $PRESET_OK && [ "$PRESET_EFFECTIVE" = "critical" ]; then
         echo "              A critical task needs two reviews through pwsh scripts/handoff.ps1 review-run: code, then security."
+    elif $PRESET_OK && [ "$PRESET_EFFECTIVE" = "quick" ]; then
+        echo "              Implementer, then the Verifier, then your commit; at most 5 changed files."
     fi
-    echo "Commit:       $(_commit_status_text)"
+    if $PRESET_OK && [ "$PRESET_EFFECTIVE" = "quick" ] && { [ "$STATE" = "IMPLEMENTED" ] || [ "$STATE" = "REVIEW_DONE" ]; }; then
+        echo "Commit:       Verified only by pwsh scripts/handoff.ps1 commit-check - a quick task needs a Verifier PASS for these bytes and your token."
+    else
+        echo "Commit:       $(_commit_status_text)"
+    fi
     [ -f "$(pwd)/.agents/skills/codex-claude-handoff/SKILL.md" ] && \
         echo "Protocol:     installed (canonical: .ai/skills/codex-claude-handoff/; roles: .ai/roles/ROLE_ASSIGNMENT.md)"
     _push_reminder
@@ -986,6 +1046,47 @@ cmd_commit_check() {
     # "git add -A" to clear a protocol stop is exactly how a live token reaches
     # history. Name-based only: Bash does not read file contents here.
     _warn_credential_paths
+    # v3.20.2 (review fix): the sections the gates read must each appear once, as handoff.ps1
+    # requires; a second '## Status' could otherwise carry a state the first does not. A UTF-8
+    # BOM before the first line is dropped here exactly as _section_content drops it.
+    local dup_heading dup_count
+    for dup_heading in "Status" "Changed Files" "Last Update" "Task Actors" "Plan"; do
+        dup_count="$(tr -d '\r' < "$HANDOFF_FILE" | awk -v h="$(printf '## %s' "$dup_heading" | tr '[:upper:]' '[:lower:]')" -v bom="$(printf '\357\273\277')" '{ t = $0; if (NR == 1 && index(t, bom) == 1) t = substr(t, length(bom) + 1); sub(/[[:space:]]+$/, "", t); if (tolower(t) == h) c++ } END { print c + 0 }')"
+        if [ "$dup_count" -gt 1 ]; then
+            echo "Commit: BLOCKED - AI_HANDOFF.md has $dup_count '## $dup_heading' sections, and the gates read exactly one. Keep the one that is true and remove the others by hand before continuing."
+            echo ""
+            exit 1
+        fi
+    done
+    # v3.20.2 (review fix): an integrity hold refuses at every level, as in handoff.ps1.
+    local integrity_reason
+    if integrity_reason="$(_integrity_hold_reason)"; then
+        echo "Commit: BLOCKED - an integrity hold stands: $integrity_reason. The harness could not finish the boundary of an agent turn, so nothing that turn may have forged is committed, at any level; a preset change does not clear it. Check the files the hold names, then run (typed by you): pwsh scripts/handoff.ps1 integrity-clear"
+        echo "Stop category: User Decision - the hold is lifted only by the user."
+        echo ""
+        exit 1
+    fi
+    # v3.20.2: a quick task's commit rests on the Verifier's record, which only handoff.ps1
+    # reads (bound to HEAD and the SHA-256 of every changed file).
+    if { [ "$STATE" = "IMPLEMENTED" ] || [ "$STATE" = "REVIEW_DONE" ]; } && [ "$WAITING_FOR" = "User" ]; then
+        _task_preset_state
+        # v3.20.2 (review fix): the same rule as handoff.ps1: a held task still declared quick
+        # is refused, at IMPLEMENTED and at REVIEW_DONE alike.
+        if $PRESET_OK && $PRESET_HELD; then
+            echo "Task Preset: $PRESET_DISPLAY"
+            echo "Commit: BLOCKED - this task was declared quick, but $PRESET_HOLD. A held task still declared quick is never committed. Reinstall the dependencies yourself (npm ci), check what the turn changed, then set quick again, typed by you: pwsh scripts/handoff.ps1 preset -Set quick. Or send it to a review: pwsh scripts/handoff.ps1 preset -Set standard, then review-run."
+            echo "Stop category: User Decision - the hold is cleared only by the user."
+            echo ""
+            exit 1
+        fi
+        if $PRESET_OK && [ "$PRESET_EFFECTIVE" = "quick" ]; then
+            echo "Task Preset: $PRESET_DISPLAY"
+            echo "Commit: BLOCKED in handoff.sh - a quick task has no Reviewer, so its commit needs a Verifier PASS for exactly these bytes, and that is verified only by pwsh scripts/handoff.ps1 commit-check, which reads VERIFY_LAST.json. Run: pwsh scripts/handoff.ps1 verify"
+            echo "Stop category: Environment/Preflight (tool unavailable) - not a user decision."
+            echo ""
+            exit 1
+        fi
+    fi
     if [ "$STATE" = "REVIEW_DONE" ] && [ "$WAITING_FOR" = "User" ]; then
         # v3.20.1: a broken level line is refused, and a critical task's two review passes are
         # verified by the PowerShell commit check, which reads both harness records.
@@ -1044,7 +1145,7 @@ cmd_commit_check() {
             echo ""
             exit 1
         fi
-        local LOCAL_IGNORED="AI_HANDOFF.md NEXT_TURN.md USER_REQUEST.md HANDOFF_LOOP.log AI_SEQUENCE.md HANDOFF_RUN.json REVIEW.jsonl REVIEW_LAST.md REVIEW_SECURITY.jsonl REVIEW_SECURITY_LAST.md MASTER.jsonl MASTER_LAST.md IMPLEMENTER.jsonl IMPLEMENTER_LAST.md IMPLEMENTER_COMMAND.md CODEX_REVIEW.jsonl CODEX_REVIEW_LAST.md CODEX_MASTER.jsonl CODEX_MASTER_LAST.md CLAUDE_IMPLEMENTER.jsonl CLAUDE_IMPLEMENTER_LAST.md CLAUDE_IMPLEMENTER_COMMAND.md VERIFY_LAST.json .ai/roles/ROLE_ASSIGNMENT.md"
+        local LOCAL_IGNORED="AI_HANDOFF.md NEXT_TURN.md USER_REQUEST.md HANDOFF_LOOP.log AI_SEQUENCE.md HANDOFF_RUN.json REVIEW.jsonl REVIEW_LAST.md REVIEW_SECURITY.jsonl REVIEW_SECURITY_LAST.md MASTER.jsonl MASTER_LAST.md IMPLEMENTER.jsonl IMPLEMENTER_LAST.md IMPLEMENTER_COMMAND.md CODEX_REVIEW.jsonl CODEX_REVIEW_LAST.md CODEX_MASTER.jsonl CODEX_MASTER_LAST.md CLAUDE_IMPLEMENTER.jsonl CLAUDE_IMPLEMENTER_LAST.md CLAUDE_IMPLEMENTER_COMMAND.md VERIFY_LAST.json HANDOFF_INTEGRITY_HOLD.json .ai/roles/ROLE_ASSIGNMENT.md"
         local commit_files=() actual_files=()
         local line entry in_cf=false
         local status_suffix_re='^(.*[^[:space:]])[[:space:]]+\((new|new file|added|modified|updated|changed|deleted|removed|renamed)\)$'
@@ -1774,7 +1875,7 @@ cmd_preset_blocked() {
     echo "preset is not available in handoff.sh."
     echo "The task's depth level is set in PowerShell only, so one command owns its rules and the AI_HANDOFF.md write."
     echo "To show it:  bash scripts/handoff.sh status   (the Task Preset line)"
-    echo "To set it:   pwsh scripts/handoff.ps1 preset -Set <standard|critical>"
+    echo "To set it:   pwsh scripts/handoff.ps1 preset -Set <standard|critical|quick>"
     echo "Nothing was changed."
     echo "Stop category: Environment/Preflight (tool unavailable) - not a user decision."
     echo ""

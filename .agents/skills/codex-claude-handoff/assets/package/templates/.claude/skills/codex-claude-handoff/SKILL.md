@@ -13,7 +13,7 @@ description: >-
 license: Apache-2.0
 metadata:
   status: public-beta
-  version: "3.20.1"
+  version: "3.20.2"
 ---
 
 # Codex-Claude Handoff
@@ -41,6 +41,11 @@ budget limits. General question dialogue still advances through explicit turns.
   approved scope for another bounded implementation pass.
 - **Continuity survives tool boundaries.** Project-local files preserve the next
   actor and the reasoning needed to resume across VS Code windows and CLI turns.
+- **Model choice follows the work, not a frozen model list.** The Master selects
+  a stable economy, standard, read-only, or high-reasoning profile. The installed
+  Claude adapter maps that profile to whatever current Claude model the project
+  configures and safely inherits the host default when no mapping exists. For
+  Codex UI turns, the same profile is guidance because the host controls selection.
 - Fails closed on inconsistent roles, scope mismatches, no-progress turns,
   timeouts, or malformed review output.
 - Keeps roles configurable: with explicit user approval, Codex and Claude Code can
